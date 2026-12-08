@@ -1,0 +1,155 @@
+
+name: Build SDM845 Kernel Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: Kernel source repository
+        default: https://codeberg.org/magdesign/linux.git
+        required: true
+      branch:
+        description: Kernel branch or tag
+        default: sdm845-magi
+        required: true
+      defconfig:
+        description: Kernel defconfig
+        default: pocof1_magi_defconfig
+        required: true
+      fragment:
+        description: Additional config fragment
+        default: sdm845.config
+        required: false
+      localversion:
+        description: Kernel version suffix
+        default: ""
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+
+    env:
+      ARCH: arm64
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      KBUILD_BUILD_USER: github
+      KBUILD_BUILD_HOST: kernel-builder
+
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git bc bison flex build-essential \
+            libssl-dev libelf-dev dwarves cpio \
+            rsync fakeroot debhelper debhelper-compat \
+            libdw-dev ccache kmod zstd xz-utils \
+            libncurses-dev
+
+      - name: Clone kernel
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          git clone --depth 1 --branch "$BRANCH" \
+            -- "$REPOSITORY" linux
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: kernel-arm64-${{ inputs.defconfig }}-${{ github.run_id }}
+          restore-keys: |
+            kernel-arm64-${{ inputs.defconfig }}-
+            kernel-arm64-
+
+      - name: Configure kernel
+        working-directory: linux
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          FRAGMENT: ${{ inputs.fragment }}
+        run: |
+          configs=("$DEFCONFIG")
+
+          if [ -n "$FRAGMENT" ]; then
+            configs+=("$FRAGMENT")
+          fi
+
+          make "${configs[@]}"
+
+          scripts/config --disable LOCALVERSION_AUTO
+
+          make olddefconfig
+
+      - name: Kernel information
+        working-directory: linux
+        env:
+          LOCALVERSION: ${{ inputs.localversion }}
+        run: |
+          VERSION=$(make -s kernelrelease)
+          COMMIT=$(git rev-parse HEAD)
+
+          echo "KERNEL_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+          {
+            echo "Kernel: $VERSION"
+            echo "Commit: $COMMIT"
+            echo "Compiler: $(gcc --version | head -1)"
+            echo "Architecture: $(uname -m)"
+          } | tee ../build-info.txt
+
+          cat ../build-info.txt >> "$GITHUB_STEP_SUMMARY"
+
+          ccache --zero-stats
+          df -h
+
+      - name: Build Debian packages
+        working-directory: linux
+        env:
+          LOCALVERSION: ${{ inputs.localversion }}
+        run: |
+          set -o pipefail
+
+          make -j"$(nproc)" \
+            CC="ccache gcc" \
+            bindeb-pkg 2>&1 | tee ../build.log
+
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
+
+      - name: Prepare artifacts
+        run: |
+          mkdir -p artifacts
+
+          cp linux-image-*_arm64.deb artifacts/
+          cp linux-headers-*_arm64.deb artifacts/
+          cp linux/.config artifacts/kernel.config
+          cp build-info.txt artifacts/
+
+          cd artifacts
+          sha256sum *.deb > SHA256SUMS
+
+      - name: Upload kernel packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobian-sdm845-${{ env.KERNEL_VERSION }}
+          path: artifacts/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
