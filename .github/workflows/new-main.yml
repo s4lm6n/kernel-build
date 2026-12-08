@@ -14,7 +14,7 @@ on:
         required: true
       defconfig:
         description: Kernel defconfig
-        default: pocof1_magi_defconfig
+        default: sdm845_magi_defconfig
         required: true
       fragment:
         description: Additional config fragment
@@ -113,6 +113,7 @@ jobs:
         working-directory: linux
         env:
           LOCALVERSION: ${{ inputs.localversion }}
+          DEB_BUILD_PROFILES: pkg.linux-upstream.nokernelheaders
         run: |
           set -o pipefail
 
@@ -129,7 +130,6 @@ jobs:
           mkdir -p artifacts
 
           cp linux-image-*_arm64.deb artifacts/
-          cp linux-headers-*_arm64.deb artifacts/
           cp linux/.config artifacts/kernel.config
           cp build-info.txt artifacts/
 
