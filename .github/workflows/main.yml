@@ -28,7 +28,7 @@ jobs:
           
           # 1. Generate core Snapdragon configurations
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            pocof1_magi_defconfig
+            pocof1_magi_defconfig sdm845.config
 
           # 2. Prevent the build system from appending tracking hashes (+g559dcc2...)
           scripts/config --disable LOCALVERSION_AUTO
