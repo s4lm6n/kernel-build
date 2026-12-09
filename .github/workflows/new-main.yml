@@ -1,5 +1,5 @@
 
-name: Build SDM845 Kernel Package
+name: Build MAGI-SDM845 Kernel Package
 
 on:
   workflow_dispatch:
@@ -16,13 +16,9 @@ on:
         description: Kernel defconfig
         default: sdm845_magi_defconfig
         required: true
-      fragment:
-        description: Additional config fragment
-        default: sdm845.config
-        required: false
       localversion:
         description: Kernel version suffix
-        default: ""
+        default: "-sdm845"
         required: false
 
 permissions:
@@ -35,6 +31,7 @@ jobs:
 
     env:
       ARCH: arm64
+      LOCALVERSION: ${{ inputs.localversion }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3G
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -73,24 +70,32 @@ jobs:
         working-directory: linux
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
-          FRAGMENT: ${{ inputs.fragment }}
         run: |
-          configs=("$DEFCONFIG")
+          make "$DEFCONFIG"
 
-          if [ -n "$FRAGMENT" ]; then
-            configs+=("$FRAGMENT")
-          fi
+          # Remove additional version suffix files
+          rm -f localversion*
 
-          make "${configs[@]}"
+          # Remove linux-next suffix from EXTRAVERSION
+          sed -i '/^EXTRAVERSION =/s/-next-[0-9]\{8\}//' Makefile
 
+          # Disable automatic Git commit suffix
           scripts/config --disable LOCALVERSION_AUTO
+          scripts/config --set-str LOCALVERSION ""
+
+          # Disable debug information
+          scripts/config --enable DEBUG_INFO_NONE
+          scripts/config --disable DEBUG_INFO
+          scripts/config --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
+          scripts/config --disable DEBUG_INFO_DWARF4
+          scripts/config --disable DEBUG_INFO_DWARF5
+          scripts/config --disable DEBUG_INFO_BTF
+          scripts/config --disable DEBUG_INFO_BTF_MODULES
 
           make olddefconfig
 
       - name: Kernel information
         working-directory: linux
-        env:
-          LOCALVERSION: ${{ inputs.localversion }}
         run: |
           VERSION=$(make -s kernelrelease)
           COMMIT=$(git rev-parse HEAD)
@@ -111,9 +116,6 @@ jobs:
 
       - name: Build Debian packages
         working-directory: linux
-        env:
-          LOCALVERSION: ${{ inputs.localversion }}
-          DEB_BUILD_PROFILES: pkg.linux-upstream.nokernelheaders
         run: |
           set -o pipefail
 
@@ -129,17 +131,30 @@ jobs:
         run: |
           mkdir -p artifacts
 
-          cp linux-image-*_arm64.deb artifacts/
+          # Copy kernel image and headers, excluding debug packages
+          find . -maxdepth 1 -type f \
+            \( -name 'linux-image-*_arm64.deb' \
+            -o -name 'linux-headers-*_arm64.deb' \) \
+            ! -name '*-dbg_*' \
+            ! -name '*-dbgsym_*' \
+            -exec cp -v {} artifacts/ \;
+
+          # Verify required packages exist
+          compgen -G "artifacts/linux-image-*.deb" > /dev/null
+          compgen -G "artifacts/linux-headers-*.deb" > /dev/null
+
           cp linux/.config artifacts/kernel.config
           cp build-info.txt artifacts/
 
           cd artifacts
           sha256sum *.deb > SHA256SUMS
 
+          ls -lh
+
       - name: Upload kernel packages
         uses: actions/upload-artifact@v4
         with:
-          name: mobian-sdm845-${{ env.KERNEL_VERSION }}
+          name: ${{ env.KERNEL_VERSION }}
           path: artifacts/
           compression-level: 0
           if-no-files-found: error
