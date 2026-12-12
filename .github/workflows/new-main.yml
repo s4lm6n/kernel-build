@@ -18,7 +18,7 @@ on:
         required: true
       localversion:
         description: Kernel version suffix
-        default: "-sdm845"
+        default: "-sdm845-dev"
         required: false
 
 permissions:
@@ -66,6 +66,7 @@ jobs:
             kernel-arm64-${{ inputs.defconfig }}-
             kernel-arm64-
 
+      
       - name: Configure kernel
         working-directory: linux
         env:
@@ -83,16 +84,17 @@ jobs:
           scripts/config --disable LOCALVERSION_AUTO
           scripts/config --set-str LOCALVERSION ""
 
-          # Disable debug information
-          scripts/config --enable DEBUG_INFO_NONE
-          scripts/config --disable DEBUG_INFO
-          scripts/config --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
-          scripts/config --disable DEBUG_INFO_DWARF4
-          scripts/config --disable DEBUG_INFO_DWARF5
-          scripts/config --disable DEBUG_INFO_BTF
-          scripts/config --disable DEBUG_INFO_BTF_MODULES
+          # Do not force kernel lockdown
+          scripts/config --disable LOCK_DOWN_KERNEL_FORCE_INTEGRITY
+          scripts/config --disable LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY
+          scripts/config --enable LOCK_DOWN_KERNEL_FORCE_NONE
 
           make olddefconfig
+
+          # Verify kernel configuration
+          grep -E 'CONFIG_(LOCK_DOWN_KERNEL_FORCE|KALLSYMS|KPROBES|QCOM_SCM|QCOM_QSEECOM|QCOM_TZMEM|DEBUG_INFO|MODULE_SIG|CFI)' .config
+
+          grep -q '^CONFIG_LOCK_DOWN_KERNEL_FORCE_NONE=y$' .config
 
       - name: Kernel information
         working-directory: linux
