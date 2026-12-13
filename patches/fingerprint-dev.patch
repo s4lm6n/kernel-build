@@ -16,7 +16,7 @@ index 127365a..8779b03 100644
  
  	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749..f816459 100644
+index e246749..bf6b4c7 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -94,35 +94,11 @@ struct qcom_scm_qseecom_resp {
@@ -131,7 +131,7 @@ index e246749..f816459 100644
  		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
 -		return status;
 -	}
- 
+-
 -	/*
 -	 * TODO: Handle incomplete and blocked calls:
 -	 *
@@ -142,7 +142,7 @@ index e246749..f816459 100644
 -	 */
 -	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
 -	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
--
+ 
 -	return 0;
 +unlock:
 +	mutex_unlock(&qcom_scm_qseecom_call_lock);
@@ -187,15 +187,25 @@ index e246749..f816459 100644
  
  	if (status)
  		return status;
-@@ -2189,6 +2178,7 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2189,10 +2178,15 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	struct qcom_scm_desc desc = {};
  	phys_addr_t req_phys;
  	phys_addr_t rsp_phys;
 +	bool uncertain;
  	int status;
  
- 	req_phys = qcom_tzmem_to_phys(req);
-@@ -2206,7 +2196,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+-	req_phys = qcom_tzmem_to_phys(req);
+-	rsp_phys = qcom_tzmem_to_phys(rsp);
++	status = qcom_tzmem_validate_range(req, req_size, &req_phys);
++	if (status)
++		return status;
++	status = qcom_tzmem_validate_range(rsp, rsp_size, &rsp_phys);
++	if (status)
++		return status;
+ 
+ 	desc.owner = QSEECOM_TZ_OWNER_TZ_APPS;
+ 	desc.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER;
+@@ -2206,7 +2200,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	desc.args[3] = rsp_phys;
  	desc.args[4] = rsp_size;
  
@@ -210,10 +220,10 @@ index e246749..f816459 100644
  	if (status)
  		return status;
 diff --git a/drivers/firmware/qcom/qcom_scm.h b/drivers/firmware/qcom/qcom_scm.h
-index 06d7508..dfa4f2b 100644
+index 06d7508..dc2c715 100644
 --- a/drivers/firmware/qcom/qcom_scm.h
 +++ b/drivers/firmware/qcom/qcom_scm.h
-@@ -66,6 +66,46 @@ struct qcom_scm_res {
+@@ -66,6 +66,47 @@ struct qcom_scm_res {
  	u64 result[MAX_QCOM_SCM_RETS];
  };
  
@@ -256,12 +266,13 @@ index 06d7508..dfa4f2b 100644
 +}
 +
 +void qcom_tzmem_quarantine(void *vaddr);
++int qcom_tzmem_validate_range(void *vaddr, size_t size, phys_addr_t *paddr);
 +
  int qcom_scm_wait_for_wq_completion(struct device *dev, u32 wq_ctx);
  int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending);
  
 diff --git a/drivers/firmware/qcom/qcom_tzmem.c b/drivers/firmware/qcom/qcom_tzmem.c
-index 629d6d5..19ffbcb 100644
+index 629d6d5..1d7cfda 100644
 --- a/drivers/firmware/qcom/qcom_tzmem.c
 +++ b/drivers/firmware/qcom/qcom_tzmem.c
 @@ -43,6 +43,7 @@ struct qcom_tzmem_pool {
@@ -356,3 +367,53 @@ index 629d6d5..19ffbcb 100644
  
  	if (!chunk) {
  		WARN(1, "Virtual address %p not owned by TZ memory allocator",
+@@ -473,6 +513,49 @@ void qcom_tzmem_free(void *vaddr)
+ }
+ EXPORT_SYMBOL_GPL(qcom_tzmem_free);
+ 
++/*
++ * Translate a complete range in a live TZMEM allocation. Interior pointers
++ * are valid, but the range must not cross the allocation boundary. The
++ * caller must own the allocation throughout validation and submission.
++ */
++int qcom_tzmem_validate_range(void *vaddr, size_t size, phys_addr_t *paddr)
++{
++	unsigned long addr = (unsigned long)vaddr;
++	struct qcom_tzmem_chunk *chunk;
++	struct radix_tree_iter iter;
++	void __rcu **slot;
++	phys_addr_t phys;
++	size_t offset;
++
++	if (!paddr)
++		return -EINVAL;
++	*paddr = 0;
++	if (!vaddr || !size)
++		return -EINVAL;
++
++	guard(spinlock_irqsave)(&qcom_tzmem_chunks_lock);
++	radix_tree_for_each_slot(slot, &qcom_tzmem_chunks, &iter, 0) {
++		chunk = radix_tree_deref_slot_protected(slot,
++						&qcom_tzmem_chunks_lock);
++		if (addr < iter.index || addr - iter.index >= chunk->size)
++			continue;
++
++		offset = addr - iter.index;
++		if (chunk->quarantined)
++			return -ESHUTDOWN;
++		if (size > chunk->size - offset)
++			return -EINVAL;
++
++		phys = gen_pool_virt_to_phys(chunk->owner->genpool, addr);
++		if (!phys || phys == (phys_addr_t)-1)
++			return -EFAULT;
++		*paddr = phys;
++		return 0;
++	}
++
++	return -EINVAL;
++}
++
+ /**
+  * qcom_tzmem_to_phys() - Map the virtual address of TZ memory to physical.
+  * @vaddr: Virtual address of memory allocated from a TZ memory pool.
