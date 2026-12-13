@@ -1,0 +1,147 @@
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index e246749..e4bb709 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2007,6 +2007,9 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
+ /* Lock for QSEECOM SCM call executions */
+ static DEFINE_MUTEX(qcom_scm_qseecom_call_lock);
+ 
++/* Protected by qcom_scm_qseecom_call_lock; no reset without a reboot. */
++static bool qcom_scm_qseecom_quarantined;
++
+ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+ 				   struct qcom_scm_qseecom_resp *res)
+ {
+@@ -2032,51 +2035,57 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+ }
+ 
+ /**
+- * qcom_scm_qseecom_call() - Perform a QSEECOM SCM call.
++ * qcom_scm_qseecom_call() - Perform a serialized QSEECOM SCM call.
+  * @desc: SCM call descriptor.
+- * @res:  SCM call response (output).
++ * @res: SCM call response (output).
++ * @app_transaction: True for application requests, not version queries.
++ * @uncertain: Optional output, true only if this submitted call is uncertain.
+  *
+- * Performs the QSEECOM SCM call described by @desc, returning the response in
+- * @rsp.
++ * Reject subsequent QSEECOM calls after uncertain application completion.
++ * This is containment, not cancellation. Caller-owned buffers and transport
++ * allocations still need their own lifetime guarantees.
+  *
+- * Return: Zero on success, nonzero on failure.
++ * Return: Zero on success, negative errno on transport or containment failure.
+  */
+ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+-				 struct qcom_scm_qseecom_resp *res)
++				 struct qcom_scm_qseecom_resp *res,
++				 bool app_transaction, bool *uncertain)
+ {
+ 	int status;
+ 
+-	/*
+-	 * Note: Multiple QSEECOM SCM calls should not be executed same time,
+-	 * so lock things here. This needs to be extended to callback/listener
+-	 * handling when support for that is implemented.
+-	 */
++	if (uncertain)
++		*uncertain = false;
+ 
+ 	mutex_lock(&qcom_scm_qseecom_call_lock);
++	if (qcom_scm_qseecom_quarantined) {
++		status = -ESHUTDOWN;
++		goto unlock;
++	}
++
+ 	status = __qcom_scm_qseecom_call(desc, res);
+-	mutex_unlock(&qcom_scm_qseecom_call_lock);
++
++	/* Version responses are not application result codes. */
++	if (app_transaction && (status ||
++	    (res->result != QSEECOM_RESULT_SUCCESS &&
++	     res->result != QSEECOM_RESULT_FAILURE))) {
++		qcom_scm_qseecom_quarantined = true;
++		if (uncertain)
++			*uncertain = true;
++		dev_err(__scm->dev,
++			"qseecom: uncertain application completion; further calls disabled\n");
++		if (!status)
++			status = -EIO;
++	}
+ 
+ 	dev_dbg(__scm->dev, "%s: owner=%x, svc=%x, cmd=%x, result=%lld, type=%llx, data=%llx\n",
+ 		__func__, desc->owner, desc->svc, desc->cmd, res->result,
+ 		res->resp_type, res->data);
+-
+-	if (status) {
++	if (status)
+ 		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
+-		return status;
+-	}
+-
+-	/*
+-	 * TODO: Handle incomplete and blocked calls:
+-	 *
+-	 * Incomplete and blocked calls are not supported yet. Some devices
+-	 * and/or commands require those, some don't. Let's warn about them
+-	 * prominently in case someone attempts to try these commands with a
+-	 * device/command combination that isn't supported yet.
+-	 */
+-	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
+-	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
+ 
+-	return 0;
++unlock:
++	mutex_unlock(&qcom_scm_qseecom_call_lock);
++	return status;
+ }
+ 
+ /**
+@@ -2101,7 +2110,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+ 	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
+ 	desc.args[0] = feature;
+ 
+-	ret = qcom_scm_qseecom_call(&desc, &res);
++	ret = qcom_scm_qseecom_call(&desc, &res, false, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2127,6 +2136,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+ 	unsigned long app_name_len = strlen(app_name);
+ 	struct qcom_scm_desc desc = {};
+ 	struct qcom_scm_qseecom_resp res = {};
++	bool uncertain;
+ 	int status;
+ 
+ 	if (app_name_len >= name_buf_size)
+@@ -2138,6 +2148,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+ 	if (!name_buf)
+ 		return -ENOMEM;
+ 
++	memset(name_buf, 0, name_buf_size);
+ 	memcpy(name_buf, app_name, app_name_len);
+ 
+ 	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+@@ -2147,7 +2158,10 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+ 	desc.args[0] = qcom_tzmem_to_phys(name_buf);
+ 	desc.args[1] = app_name_len;
+ 
+-	status = qcom_scm_qseecom_call(&desc, &res);
++	status = qcom_scm_qseecom_call(&desc, &res, true, &uncertain);
++	/* Keep the submitted lookup allocation unavailable for reuse. */
++	if (uncertain)
++		name_buf = NULL;
+ 
+ 	if (status)
+ 		return status;
+@@ -2206,7 +2220,7 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 	desc.args[3] = rsp_phys;
+ 	desc.args[4] = rsp_size;
+ 
+-	status = qcom_scm_qseecom_call(&desc, &res);
++	status = qcom_scm_qseecom_call(&desc, &res, true, NULL);
+ 
+ 	if (status)
+ 		return status;
+    
