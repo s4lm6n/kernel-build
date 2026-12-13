@@ -1,8 +1,8 @@
 diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
-index 54b9abf..6b83b97 100644
+index 54b9abf..4779c9d 100644
 --- a/drivers/firmware/qcom/Kconfig
 +++ b/drivers/firmware/qcom/Kconfig
-@@ -75,4 +75,16 @@ config QCOM_QSEECOM_UEFISECAPP
+@@ -75,4 +75,18 @@ config QCOM_QSEECOM_UEFISECAPP
  	  Select Y here to provide access to EFI variables on the aforementioned
  	  platforms.
  
@@ -14,7 +14,9 @@ index 54b9abf..6b83b97 100644
 +	  Development-only GPIO, clock and interrupt control for the Poco F1
 +	  fingerprint-test device tree node. Does not communicate with
 +	  TrustZone or the SPI controller and does not perform authentication.
-+	  The sensor is not automatically powered on at probe.
++	  The sensor is not automatically powered on at probe. A root-only
++	  diagnostic can check the fpcber firmware snapshot without loading it
++	  into TrustZone.
 +
 +	  Enabled by default only in this experimental development patch.
 +
@@ -30,10 +32,10 @@ index 74c6558..9e0af9f 100644
 +obj-$(CONFIG_QCOM_BERYLLIUM_FPC_TEST) += qcom_beryllium_fpc_test.o
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_test.c b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
 new file mode 100644
-index 0000000..83e9132
+index 0000000..7a0bf66
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,419 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Poco F1 fingerprint electrical-control test driver.
@@ -45,6 +47,8 @@ index 0000000..83e9132
 +#include <linux/atomic.h>
 +#include <linux/clk.h>
 +#include <linux/delay.h>
++#include <linux/elf.h>
++#include <linux/firmware.h>
 +#include <linux/device.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/interrupt.h>
@@ -52,6 +56,10 @@ index 0000000..83e9132
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
++#include <linux/overflow.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
 +#include <linux/sysfs.h>
 +
 +struct fpc1020_data {
@@ -222,7 +230,128 @@ index 0000000..83e9132
 +}
 +static DEVICE_ATTR(irq_count, 0400, irq_count_show, NULL);
 +
++#define FPC_FW_MAX_SEGMENTS 32
++#define FPC_FW_MAX_SIZE SZ_8M
++
++/*
++ * Keep each firmware reference until its bytes have been copied. No secure
++ * calls here: this diagnostic does not authenticate the firmware signature.
++ * Preserve the existing MDT + numbered segment byte layout.
++ */
++static int fpc_snapshot_firmware(struct device *dev, void **out_buf,
++				 size_t *out_mdt_len, size_t *out_total_len,
++				 u16 *out_count)
++{
++	const struct firmware *mdt;
++	const struct firmware *segments[FPC_FW_MAX_SEGMENTS] = {};
++	char name[32];
++	size_t total, next, offset;
++	u16 count;
++	void *buf;
++	int ret, i;
++
++	*out_buf = NULL;
++	*out_mdt_len = 0;
++	*out_total_len = 0;
++	*out_count = 0;
++
++	ret = request_firmware_direct(&mdt, "fpcber.mdt", dev);
++	if (ret)
++		return ret;
++	ret = -EINVAL;
++	if (mdt->size < EI_NIDENT || mdt->size > FPC_FW_MAX_SIZE ||
++	    memcmp(mdt->data, ELFMAG, SELFMAG) ||
++	    mdt->data[EI_DATA] != ELFDATA2LSB)
++		goto release;
++	switch (mdt->data[EI_CLASS]) {
++	case ELFCLASS32:
++		if (mdt->size < sizeof(struct elf32_hdr))
++			goto release;
++		count = get_unaligned_le16(mdt->data +
++				offsetof(struct elf32_hdr, e_phnum));
++		break;
++	case ELFCLASS64:
++		if (mdt->size < sizeof(struct elf64_hdr))
++			goto release;
++		count = get_unaligned_le16(mdt->data +
++				offsetof(struct elf64_hdr, e_phnum));
++		break;
++	default:
++		goto release;
++	}
++	if (!count || count > FPC_FW_MAX_SEGMENTS)
++		goto release;
++
++	total = mdt->size;
++	for (i = 0; i < count; i++) {
++		snprintf(name, sizeof(name), "fpcber.b%02d", i);
++		ret = request_firmware_direct(&segments[i], name, dev);
++		if (ret)
++			goto release;
++		if (check_add_overflow(total, segments[i]->size, &next) ||
++		    next > FPC_FW_MAX_SIZE) {
++			ret = -EFBIG;
++			goto release;
++		}
++		total = next;
++	}
++
++	buf = kvmalloc(total, GFP_KERNEL);
++	if (!buf) {
++		ret = -ENOMEM;
++		goto release;
++	}
++	memcpy(buf, mdt->data, mdt->size);
++	offset = mdt->size;
++	for (i = 0; i < count; i++) {
++		if (segments[i]->size)
++			memcpy((u8 *)buf + offset, segments[i]->data,
++			       segments[i]->size);
++		offset += segments[i]->size;
++	}
++	*out_buf = buf;
++	*out_mdt_len = mdt->size;
++	*out_total_len = total;
++	*out_count = count;
++	ret = 0;
++release:
++	for (i = 0; i < FPC_FW_MAX_SEGMENTS; i++)
++		if (segments[i])
++			release_firmware(segments[i]);
++	release_firmware(mdt);
++	return ret;
++}
++
++/* Explicit, root-only diagnostic; no sensor power or secure-world calls. */
++static ssize_t firmware_info_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct fpc1020_data *f = dev_get_drvdata(dev);
++	void *snapshot;
++	size_t mdt_len, total_len;
++	u16 count;
++	int ret;
++
++	mutex_lock(&f->lock);
++	if (f->prepared || f->power_touched) {
++		ret = -EBUSY;
++		goto out;
++	}
++	ret = fpc_snapshot_firmware(dev, &snapshot, &mdt_len, &total_len,
++				    &count);
++	if (ret)
++		goto out;
++	kvfree(snapshot);
++	ret = sysfs_emit(buf, "segments=%u mdt_bytes=%zu total_bytes=%zu\n",
++			 (unsigned int)count, mdt_len, total_len);
++out:
++	mutex_unlock(&f->lock);
++	return ret;
++}
++static DEVICE_ATTR(firmware_info, 0400, firmware_info_show, NULL);
++
 +static struct attribute *fpc_attrs[] = {
++	&dev_attr_firmware_info.attr,
 +	&dev_attr_device_prepare.attr,
 +	&dev_attr_hw_reset.attr,
 +	&dev_attr_irq.attr,
@@ -600,18 +729,21 @@ index 06d7508..dc2c715 100644
  int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending);
  
 diff --git a/drivers/firmware/qcom/qcom_tzmem.c b/drivers/firmware/qcom/qcom_tzmem.c
-index 629d6d5..1d7cfda 100644
+index 629d6d5..ca8b9b6 100644
 --- a/drivers/firmware/qcom/qcom_tzmem.c
 +++ b/drivers/firmware/qcom/qcom_tzmem.c
-@@ -43,6 +43,7 @@ struct qcom_tzmem_pool {
+@@ -42,7 +42,9 @@ struct qcom_tzmem_pool {
+ };
  
  struct qcom_tzmem_chunk {
- 	size_t size;
+-	size_t size;
++	size_t size; /* page-aligned backing allocation */
++	size_t requested_size;
 +	bool quarantined;
  	struct qcom_tzmem_pool *owner;
  };
  
-@@ -298,6 +299,7 @@ EXPORT_SYMBOL_GPL(qcom_tzmem_pool_new);
+@@ -298,6 +300,7 @@ EXPORT_SYMBOL_GPL(qcom_tzmem_pool_new);
   * @pool: Memory pool to free.
   *
   * Must not be called if any of the allocated chunks has not been freed.
@@ -619,7 +751,7 @@ index 629d6d5..1d7cfda 100644
   * Must not be used in atomic context.
   */
  void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
-@@ -306,6 +308,7 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
+@@ -306,6 +309,7 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
  	struct qcom_tzmem_chunk *chunk;
  	struct radix_tree_iter iter;
  	bool non_empty = false;
@@ -627,7 +759,7 @@ index 629d6d5..1d7cfda 100644
  	void __rcu **slot;
  
  	might_sleep();
-@@ -318,11 +321,19 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
+@@ -318,11 +322,19 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
  			chunk = radix_tree_deref_slot_protected(slot,
  						&qcom_tzmem_chunks_lock);
  
@@ -648,7 +780,28 @@ index 629d6d5..1d7cfda 100644
  	WARN(non_empty, "Freeing TZ memory pool with memory still allocated");
  
  	list_for_each_entry_safe(area, next, &pool->areas, list) {
-@@ -446,6 +457,30 @@ again:
+@@ -408,10 +420,11 @@ static bool qcom_tzmem_try_grow_pool(struct qcom_tzmem_pool *pool,
+  */
+ void *qcom_tzmem_alloc(struct qcom_tzmem_pool *pool, size_t size, gfp_t gfp)
+ {
++	size_t requested_size = size;
+ 	unsigned long vaddr;
+ 	int ret;
+ 
+-	if (!size)
++	if (!size || size > SIZE_MAX - (PAGE_SIZE - 1))
+ 		return NULL;
+ 
+ 	size = PAGE_ALIGN(size);
+@@ -430,6 +443,7 @@ again:
+ 	}
+ 
+ 	chunk->size = size;
++	chunk->requested_size = requested_size;
+ 	chunk->owner = pool;
+ 
+ 	scoped_guard(spinlock_irqsave, &qcom_tzmem_chunks_lock) {
+@@ -446,6 +460,30 @@ again:
  }
  EXPORT_SYMBOL_GPL(qcom_tzmem_alloc);
  
@@ -679,7 +832,7 @@ index 629d6d5..1d7cfda 100644
  /**
   * qcom_tzmem_free() - Release a buffer allocated from a TZ memory pool.
   * @vaddr: Virtual address of the buffer.
-@@ -456,9 +491,14 @@ void qcom_tzmem_free(void *vaddr)
+@@ -456,9 +494,14 @@ void qcom_tzmem_free(void *vaddr)
  {
  	struct qcom_tzmem_chunk *chunk;
  
@@ -695,13 +848,13 @@ index 629d6d5..1d7cfda 100644
  
  	if (!chunk) {
  		WARN(1, "Virtual address %p not owned by TZ memory allocator",
-@@ -473,6 +513,49 @@ void qcom_tzmem_free(void *vaddr)
+@@ -473,6 +516,49 @@ void qcom_tzmem_free(void *vaddr)
  }
  EXPORT_SYMBOL_GPL(qcom_tzmem_free);
  
 +/*
 + * Translate a complete range in a live TZMEM allocation. Interior pointers
-+ * are valid, but the range must not cross the allocation boundary. The
++ * are valid, but the range must fit in the originally requested size, not page padding. The
 + * caller must own the allocation throughout validation and submission.
 + */
 +int qcom_tzmem_validate_range(void *vaddr, size_t size, phys_addr_t *paddr)
@@ -723,13 +876,13 @@ index 629d6d5..1d7cfda 100644
 +	radix_tree_for_each_slot(slot, &qcom_tzmem_chunks, &iter, 0) {
 +		chunk = radix_tree_deref_slot_protected(slot,
 +						&qcom_tzmem_chunks_lock);
-+		if (addr < iter.index || addr - iter.index >= chunk->size)
++		if (addr < iter.index || addr - iter.index >= chunk->requested_size)
 +			continue;
 +
 +		offset = addr - iter.index;
 +		if (chunk->quarantined)
 +			return -ESHUTDOWN;
-+		if (size > chunk->size - offset)
++		if (size > chunk->requested_size - offset)
 +			return -EINVAL;
 +
 +		phys = gen_pool_virt_to_phys(chunk->owner->genpool, addr);
