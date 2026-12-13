@@ -1,3 +1,331 @@
+diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
+index 54b9abf..6b83b97 100644
+--- a/drivers/firmware/qcom/Kconfig
++++ b/drivers/firmware/qcom/Kconfig
+@@ -75,4 +75,16 @@ config QCOM_QSEECOM_UEFISECAPP
+ 	  Select Y here to provide access to EFI variables on the aforementioned
+ 	  platforms.
+ 
++config QCOM_BERYLLIUM_FPC_TEST
++	bool "Experimental Poco F1 fingerprint electrical test driver"
++	depends on ARCH_QCOM && OF && GPIOLIB && COMMON_CLK
++	default y
++	help
++	  Development-only GPIO, clock and interrupt control for the Poco F1
++	  fingerprint-test device tree node. Does not communicate with
++	  TrustZone or the SPI controller and does not perform authentication.
++	  The sensor is not automatically powered on at probe.
++
++	  Enabled by default only in this experimental development patch.
++
+ endmenu
+diff --git a/drivers/firmware/qcom/Makefile b/drivers/firmware/qcom/Makefile
+index 74c6558..9e0af9f 100644
+--- a/drivers/firmware/qcom/Makefile
++++ b/drivers/firmware/qcom/Makefile
+@@ -10,3 +10,4 @@ obj-$(CONFIG_QCOM_QSEECOM)	+= qcom_qseecom.o
+ obj-$(CONFIG_QCOM_QSEECOM_UEFISECAPP) += qcom_qseecom_uefisecapp.o
+ obj-$(CONFIG_QCOM_PAS)		+= qcom_pas.o
+ obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
++obj-$(CONFIG_QCOM_BERYLLIUM_FPC_TEST) += qcom_beryllium_fpc_test.o
+diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_test.c b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
+new file mode 100644
+index 0000000..83e9132
+--- /dev/null
++++ b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
+@@ -0,0 +1,292 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Poco F1 fingerprint electrical-control test driver.
++ * Based on fpc1020_platform_tee.c supplied by the user.
++ * Original driver copyright (c) 2015 Fingerprint Cards AB
++ * <tech@fingerprints.com>.
++ * GPIO and clock control only; no SPI transfers or TrustZone calls.
++ */
++#include <linux/atomic.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/sysfs.h>
++
++struct fpc1020_data {
++	struct device *dev;
++	struct gpio_desc *reset;
++	struct gpio_desc *power;
++	struct gpio_desc *irq_gpio;
++	struct mutex lock;
++	struct clk_bulk_data clocks[2];
++	bool clocks_enabled;
++	atomic64_t irq_count;
++	int irq;
++	bool irq_enabled;
++	bool power_touched;
++	bool prepared;
++};
++
++/* Caller holds lock. IRQ handler does not take this lock. */
++static int fpc_power_off(struct fpc1020_data *f)
++{
++	int rc, power_rc;
++
++	f->prepared = false;
++	if (f->irq_enabled) {
++		disable_irq(f->irq);
++		f->irq_enabled = false;
++	}
++	rc = 0;
++	if (!f->power_touched)
++		goto clocks_off;
++
++	/* Logical 1 asserts active-low reset. */
++	rc = gpiod_direction_output(f->reset, 1);
++	if (rc)
++		dev_err(f->dev, "assert reset failed: %d\n", rc);
++	usleep_range(100, 200);
++	power_rc = gpiod_direction_output(f->power, 0);
++	if (power_rc) {
++		dev_err(f->dev, "power disable failed: %d\n", power_rc);
++		rc = power_rc;
++	} else {
++		f->power_touched = false;
++	}
++clocks_off:
++	if (f->clocks_enabled) {
++		clk_bulk_disable_unprepare(ARRAY_SIZE(f->clocks), f->clocks);
++		f->clocks_enabled = false;
++	}
++	return rc;
++}
++
++static int fpc_power_on(struct fpc1020_data *f)
++{
++	int rc;
++
++	if (f->prepared)
++		return 0;
++	if (f->power_touched) {
++		rc = fpc_power_off(f);
++		if (rc)
++			return rc;
++	}
++	rc = gpiod_direction_output(f->reset, 1);
++	if (rc)
++		return rc;
++	rc = clk_bulk_prepare_enable(ARRAY_SIZE(f->clocks), f->clocks);
++	if (rc)
++		return rc;
++	f->clocks_enabled = true;
++	f->power_touched = true;
++	rc = gpiod_direction_output(f->power, 1);
++	if (rc)
++		goto rollback;
++	/* Downstream fp_vdd_vreg has a 4000 us startup delay. */
++	usleep_range(5000, 6000);
++	atomic64_set(&f->irq_count, 0);
++	enable_irq(f->irq);
++	f->irq_enabled = true;
++	rc = gpiod_direction_output(f->reset, 0);
++	if (rc)
++		goto rollback;
++	usleep_range(5000, 6000);
++	f->prepared = true;
++	return 0;
++rollback:
++	fpc_power_off(f);
++	return rc;
++}
++
++static ssize_t device_prepare_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct fpc1020_data *f = dev_get_drvdata(dev);
++	const char *state;
++
++	mutex_lock(&f->lock);
++	state = f->prepared ? "enabled" :
++		(f->power_touched ? "unknown" : "inactive");
++	mutex_unlock(&f->lock);
++	return sysfs_emit(buf, "%s\n", state);
++}
++
++static ssize_t device_prepare_store(struct device *dev,
++		struct device_attribute *attr, const char *buf, size_t count)
++{
++	struct fpc1020_data *f = dev_get_drvdata(dev);
++	int rc;
++
++	mutex_lock(&f->lock);
++	if (sysfs_streq(buf, "enable"))
++		rc = fpc_power_on(f);
++	else if (sysfs_streq(buf, "disable"))
++		rc = fpc_power_off(f);
++	else
++		rc = -EINVAL;
++	mutex_unlock(&f->lock);
++	return rc ? rc : count;
++}
++static DEVICE_ATTR(device_prepare, 0600, device_prepare_show,
++		   device_prepare_store);
++
++static ssize_t hw_reset_store(struct device *dev,
++		struct device_attribute *attr, const char *buf, size_t count)
++{
++	struct fpc1020_data *f = dev_get_drvdata(dev);
++	int rc;
++
++	if (!sysfs_streq(buf, "reset"))
++		return -EINVAL;
++	mutex_lock(&f->lock);
++	if (!f->prepared) {
++		rc = -EHOSTDOWN;
++		goto out;
++	}
++	rc = gpiod_direction_output(f->reset, 1);
++	if (rc)
++		goto rollback;
++	usleep_range(5000, 5100);
++	rc = gpiod_direction_output(f->reset, 0);
++	if (rc)
++		goto rollback;
++	usleep_range(5000, 5100);
++	goto out;
++rollback:
++	fpc_power_off(f);
++out:
++	mutex_unlock(&f->lock);
++	return rc ? rc : count;
++}
++static DEVICE_ATTR_WO(hw_reset);
++
++static ssize_t irq_show(struct device *dev, struct device_attribute *attr,
++			char *buf)
++{
++	struct fpc1020_data *f = dev_get_drvdata(dev);
++	int level = gpiod_get_value_cansleep(f->irq_gpio);
++
++	return level < 0 ? level : sysfs_emit(buf, "%d\n", level);
++}
++static DEVICE_ATTR(irq, 0400, irq_show, NULL);
++
++static ssize_t irq_count_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct fpc1020_data *f = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%lld\n", (long long)atomic64_read(&f->irq_count));
++}
++static DEVICE_ATTR(irq_count, 0400, irq_count_show, NULL);
++
++static struct attribute *fpc_attrs[] = {
++	&dev_attr_device_prepare.attr,
++	&dev_attr_hw_reset.attr,
++	&dev_attr_irq.attr,
++	&dev_attr_irq_count.attr,
++	NULL,
++};
++static const struct attribute_group fpc_group = { .attrs = fpc_attrs };
++
++static irqreturn_t fpc_irq_handler(int irq, void *data)
++{
++	struct fpc1020_data *f = data;
++
++	atomic64_inc(&f->irq_count);
++	sysfs_notify(&f->dev->kobj, NULL, "irq");
++	sysfs_notify(&f->dev->kobj, NULL, "irq_count");
++	return IRQ_HANDLED;
++}
++
++static int fpc1020_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct fpc1020_data *f;
++	int rc;
++
++	f = devm_kzalloc(dev, sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -ENOMEM;
++	f->dev = dev;
++	mutex_init(&f->lock);
++	atomic64_set(&f->irq_count, 0);
++	platform_set_drvdata(pdev, f);
++
++	f->clocks[0].id = "iface";
++	f->clocks[1].id = "core";
++	rc = devm_clk_bulk_get(dev, ARRAY_SIZE(f->clocks), f->clocks);
++	if (rc)
++		return dev_err_probe(dev, rc, "fingerprint clocks\n");
++
++	/* Reserve pins, but do not explicitly drive reset/power at probe. */
++	f->reset = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
++	if (IS_ERR(f->reset))
++		return dev_err_probe(dev, PTR_ERR(f->reset), "reset GPIO\n");
++	f->power = devm_gpiod_get(dev, "power", GPIOD_ASIS);
++	if (IS_ERR(f->power))
++		return dev_err_probe(dev, PTR_ERR(f->power), "power GPIO\n");
++	f->irq_gpio = devm_gpiod_get(dev, "irq", GPIOD_IN);
++	if (IS_ERR(f->irq_gpio))
++		return dev_err_probe(dev, PTR_ERR(f->irq_gpio), "IRQ GPIO\n");
++	f->irq = gpiod_to_irq(f->irq_gpio);
++	if (f->irq < 0)
++		return dev_err_probe(dev, f->irq, "GPIO to IRQ\n");
++
++	rc = devm_request_threaded_irq(dev, f->irq, NULL, fpc_irq_handler,
++			IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
++			dev_name(dev), f);
++	if (rc)
++		return dev_err_probe(dev, rc, "request IRQ\n");
++	rc = sysfs_create_group(&dev->kobj, &fpc_group);
++	if (rc)
++		return dev_err_probe(dev, rc, "sysfs group\n");
++
++	dev_info(dev, "beryllium electrical test ready; IRQ %d, no automatic power-on\n",
++		 f->irq);
++	return 0;
++}
++
++static void fpc1020_shutdown(struct platform_device *pdev)
++{
++	struct fpc1020_data *f = platform_get_drvdata(pdev);
++	int rc;
++
++	mutex_lock(&f->lock);
++	rc = fpc_power_off(f);
++	mutex_unlock(&f->lock);
++	if (rc)
++		dev_warn(&pdev->dev, "shutdown GPIO cleanup: %d\n", rc);
++}
++
++static void fpc1020_remove(struct platform_device *pdev)
++{
++	sysfs_remove_group(&pdev->dev.kobj, &fpc_group);
++	fpc1020_shutdown(pdev);
++}
++
++static const struct of_device_id fpc1020_of_match[] = {
++	{ .compatible = "xiaomi,beryllium-fpc-test" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fpc1020_of_match);
++
++static struct platform_driver fpc1020_driver = {
++	.probe = fpc1020_probe,
++	.remove = fpc1020_remove,
++	.shutdown = fpc1020_shutdown,
++	.driver = {
++		.name = "beryllium-fpc-test",
++		.of_match_table = fpc1020_of_match,
++	},
++};
++module_platform_driver(fpc1020_driver);
++
++MODULE_DESCRIPTION("Poco F1 fingerprint GPIO, IRQ and clock test driver");
++MODULE_LICENSE("GPL v2");
 diff --git a/drivers/firmware/qcom/qcom_scm-smc.c b/drivers/firmware/qcom/qcom_scm-smc.c
 index 127365a..8779b03 100644
 --- a/drivers/firmware/qcom/qcom_scm-smc.c
