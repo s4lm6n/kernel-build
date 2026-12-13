@@ -1,8 +1,61 @@
+diff --git a/drivers/firmware/qcom/qcom_scm-smc.c b/drivers/firmware/qcom/qcom_scm-smc.c
+index 127365a..8779b03 100644
+--- a/drivers/firmware/qcom/qcom_scm-smc.c
++++ b/drivers/firmware/qcom/qcom_scm-smc.c
+@@ -209,6 +209,12 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
+ 
+ 	ret = __scm_smc_do(dev, &smc, &smc_res, atomic);
+ 
++	/* Retain extended arguments on uncertain QSEECOM completion. */
++	if (args_virt && qcom_scm_is_qseecom_app_send(desc) &&
++	    (ret || smc_res.a0 ||
++	     qcom_scm_qseecom_result_uncertain(smc_res.a1)))
++		qcom_tzmem_quarantine(args_virt);
++
+ 	trace_scm_smc_done(ret, smc.args[0], &smc_res);
+ 
+ 	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749..e4bb709 100644
+index e246749..f816459 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
-@@ -2007,6 +2007,9 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
+@@ -94,35 +94,11 @@ struct qcom_scm_qseecom_resp {
+ 	u64 data;
+ };
+ 
+-enum qcom_scm_qseecom_result {
+-	QSEECOM_RESULT_SUCCESS			= 0,
+-	QSEECOM_RESULT_INCOMPLETE		= 1,
+-	QSEECOM_RESULT_BLOCKED_ON_LISTENER	= 2,
+-	QSEECOM_RESULT_FAILURE			= 0xFFFFFFFF,
+-};
+-
+ enum qcom_scm_qseecom_resp_type {
+ 	QSEECOM_SCM_RES_APP_ID			= 0xEE01,
+ 	QSEECOM_SCM_RES_QSEOS_LISTENER_ID	= 0xEE02,
+ };
+ 
+-enum qcom_scm_qseecom_tz_owner {
+-	QSEECOM_TZ_OWNER_SIP			= 2,
+-	QSEECOM_TZ_OWNER_TZ_APPS		= 48,
+-	QSEECOM_TZ_OWNER_QSEE_OS		= 50
+-};
+-
+-enum qcom_scm_qseecom_tz_svc {
+-	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
+-	QSEECOM_TZ_SVC_APP_MGR			= 1,
+-	QSEECOM_TZ_SVC_INFO			= 6,
+-};
+-
+-enum qcom_scm_qseecom_tz_cmd_app {
+-	QSEECOM_TZ_CMD_APP_SEND			= 1,
+-	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+-};
+-
+ enum qcom_scm_qseecom_tz_cmd_info {
+ 	QSEECOM_TZ_CMD_INFO_VERSION		= 3,
+ };
+@@ -2007,6 +1983,9 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
  /* Lock for QSEECOM SCM call executions */
  static DEFINE_MUTEX(qcom_scm_qseecom_call_lock);
  
@@ -12,7 +65,7 @@ index e246749..e4bb709 100644
  static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  				   struct qcom_scm_qseecom_resp *res)
  {
-@@ -2032,51 +2035,57 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+@@ -2032,51 +2011,56 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  }
  
  /**
@@ -59,8 +112,7 @@ index e246749..e4bb709 100644
 +
 +	/* Version responses are not application result codes. */
 +	if (app_transaction && (status ||
-+	    (res->result != QSEECOM_RESULT_SUCCESS &&
-+	     res->result != QSEECOM_RESULT_FAILURE))) {
++	    qcom_scm_qseecom_result_uncertain(res->result))) {
 +		qcom_scm_qseecom_quarantined = true;
 +		if (uncertain)
 +			*uncertain = true;
@@ -79,7 +131,7 @@ index e246749..e4bb709 100644
  		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
 -		return status;
 -	}
--
+ 
 -	/*
 -	 * TODO: Handle incomplete and blocked calls:
 -	 *
@@ -90,7 +142,7 @@ index e246749..e4bb709 100644
 -	 */
 -	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
 -	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
- 
+-
 -	return 0;
 +unlock:
 +	mutex_unlock(&qcom_scm_qseecom_call_lock);
@@ -98,7 +150,7 @@ index e246749..e4bb709 100644
  }
  
  /**
-@@ -2101,7 +2110,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+@@ -2101,7 +2085,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
  	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
  	desc.args[0] = feature;
  
@@ -107,7 +159,7 @@ index e246749..e4bb709 100644
  	if (ret)
  		return ret;
  
-@@ -2127,6 +2136,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2127,6 +2111,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	unsigned long app_name_len = strlen(app_name);
  	struct qcom_scm_desc desc = {};
  	struct qcom_scm_qseecom_resp res = {};
@@ -115,7 +167,7 @@ index e246749..e4bb709 100644
  	int status;
  
  	if (app_name_len >= name_buf_size)
-@@ -2138,6 +2148,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2138,6 +2123,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	if (!name_buf)
  		return -ENOMEM;
  
@@ -123,7 +175,7 @@ index e246749..e4bb709 100644
  	memcpy(name_buf, app_name, app_name_len);
  
  	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
-@@ -2147,7 +2158,10 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2147,7 +2133,10 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	desc.args[0] = qcom_tzmem_to_phys(name_buf);
  	desc.args[1] = app_name_len;
  
@@ -131,17 +183,176 @@ index e246749..e4bb709 100644
 +	status = qcom_scm_qseecom_call(&desc, &res, true, &uncertain);
 +	/* Keep the submitted lookup allocation unavailable for reuse. */
 +	if (uncertain)
-+		name_buf = NULL;
++		qcom_tzmem_quarantine(name_buf);
  
  	if (status)
  		return status;
-@@ -2206,7 +2220,7 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2189,6 +2178,7 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 	struct qcom_scm_desc desc = {};
+ 	phys_addr_t req_phys;
+ 	phys_addr_t rsp_phys;
++	bool uncertain;
+ 	int status;
+ 
+ 	req_phys = qcom_tzmem_to_phys(req);
+@@ -2206,7 +2196,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	desc.args[3] = rsp_phys;
  	desc.args[4] = rsp_size;
  
 -	status = qcom_scm_qseecom_call(&desc, &res);
-+	status = qcom_scm_qseecom_call(&desc, &res, true, NULL);
++	status = qcom_scm_qseecom_call(&desc, &res, true, &uncertain);
++	/* The caller still owns both allocations until we return. */
++	if (uncertain) {
++		qcom_tzmem_quarantine(req);
++		qcom_tzmem_quarantine(rsp);
++	}
  
  	if (status)
  		return status;
-    
+diff --git a/drivers/firmware/qcom/qcom_scm.h b/drivers/firmware/qcom/qcom_scm.h
+index 06d7508..dfa4f2b 100644
+--- a/drivers/firmware/qcom/qcom_scm.h
++++ b/drivers/firmware/qcom/qcom_scm.h
+@@ -66,6 +66,46 @@ struct qcom_scm_res {
+ 	u64 result[MAX_QCOM_SCM_RETS];
+ };
+ 
++/* Internal QSEECOM completion classification, shared with ARM SMC. */
++enum qcom_scm_qseecom_result {
++	QSEECOM_RESULT_SUCCESS			= 0,
++	QSEECOM_RESULT_INCOMPLETE		= 1,
++	QSEECOM_RESULT_BLOCKED_ON_LISTENER	= 2,
++	QSEECOM_RESULT_FAILURE			= 0xFFFFFFFF,
++};
++
++enum qcom_scm_qseecom_tz_owner {
++	QSEECOM_TZ_OWNER_SIP			= 2,
++	QSEECOM_TZ_OWNER_TZ_APPS		= 48,
++	QSEECOM_TZ_OWNER_QSEE_OS		= 50
++};
++
++enum qcom_scm_qseecom_tz_svc {
++	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
++	QSEECOM_TZ_SVC_APP_MGR			= 1,
++	QSEECOM_TZ_SVC_INFO			= 6,
++};
++
++enum qcom_scm_qseecom_tz_cmd_app {
++	QSEECOM_TZ_CMD_APP_SEND			= 1,
++	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
++};
++
++static inline bool qcom_scm_qseecom_result_uncertain(u64 result)
++{
++	return result != QSEECOM_RESULT_SUCCESS &&
++	       result != QSEECOM_RESULT_FAILURE;
++}
++
++static inline bool qcom_scm_is_qseecom_app_send(const struct qcom_scm_desc *desc)
++{
++	return desc->owner == QSEECOM_TZ_OWNER_TZ_APPS &&
++	       desc->svc == QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER &&
++	       desc->cmd == QSEECOM_TZ_CMD_APP_SEND;
++}
++
++void qcom_tzmem_quarantine(void *vaddr);
++
+ int qcom_scm_wait_for_wq_completion(struct device *dev, u32 wq_ctx);
+ int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending);
+ 
+diff --git a/drivers/firmware/qcom/qcom_tzmem.c b/drivers/firmware/qcom/qcom_tzmem.c
+index 629d6d5..19ffbcb 100644
+--- a/drivers/firmware/qcom/qcom_tzmem.c
++++ b/drivers/firmware/qcom/qcom_tzmem.c
+@@ -43,6 +43,7 @@ struct qcom_tzmem_pool {
+ 
+ struct qcom_tzmem_chunk {
+ 	size_t size;
++	bool quarantined;
+ 	struct qcom_tzmem_pool *owner;
+ };
+ 
+@@ -298,6 +299,7 @@ EXPORT_SYMBOL_GPL(qcom_tzmem_pool_new);
+  * @pool: Memory pool to free.
+  *
+  * Must not be called if any of the allocated chunks has not been freed.
++ * Pools containing quarantined chunks are deliberately retained until reboot.
+  * Must not be used in atomic context.
+  */
+ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
+@@ -306,6 +308,7 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
+ 	struct qcom_tzmem_chunk *chunk;
+ 	struct radix_tree_iter iter;
+ 	bool non_empty = false;
++	bool quarantined = false;
+ 	void __rcu **slot;
+ 
+ 	might_sleep();
+@@ -318,11 +321,19 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
+ 			chunk = radix_tree_deref_slot_protected(slot,
+ 						&qcom_tzmem_chunks_lock);
+ 
+-			if (chunk->owner == pool)
++			if (chunk->owner == pool) {
+ 				non_empty = true;
++				quarantined |= chunk->quarantined;
++			}
+ 		}
+ 	}
+ 
++	/* A quarantined chunk may still be referenced by secure world. */
++	if (quarantined) {
++		pr_warn("qcom_tzmem: retaining quarantined pool until reboot\n");
++		return;
++	}
++
+ 	WARN(non_empty, "Freeing TZ memory pool with memory still allocated");
+ 
+ 	list_for_each_entry_safe(area, next, &pool->areas, list) {
+@@ -446,6 +457,30 @@ again:
+ }
+ EXPORT_SYMBOL_GPL(qcom_tzmem_alloc);
+ 
++/*
++ * Retain the allocation containing vaddr, including interior pointers.
++ * The caller must still own the allocation. This is one-way containment,
++ * not cancellation: neither the chunk nor its pool may be destroyed.
++ */
++void qcom_tzmem_quarantine(void *vaddr)
++{
++	unsigned long addr = (unsigned long)vaddr;
++	struct qcom_tzmem_chunk *chunk;
++	struct radix_tree_iter iter;
++	void __rcu **slot;
++
++	guard(spinlock_irqsave)(&qcom_tzmem_chunks_lock);
++	radix_tree_for_each_slot(slot, &qcom_tzmem_chunks, &iter, 0) {
++		chunk = radix_tree_deref_slot_protected(slot,
++						&qcom_tzmem_chunks_lock);
++		if (addr >= iter.index && addr - iter.index < chunk->size) {
++			chunk->quarantined = true;
++			return;
++		}
++	}
++	WARN_ON_ONCE(1);
++}
++
+ /**
+  * qcom_tzmem_free() - Release a buffer allocated from a TZ memory pool.
+  * @vaddr: Virtual address of the buffer.
+@@ -456,9 +491,14 @@ void qcom_tzmem_free(void *vaddr)
+ {
+ 	struct qcom_tzmem_chunk *chunk;
+ 
+-	scoped_guard(spinlock_irqsave, &qcom_tzmem_chunks_lock)
++	scoped_guard(spinlock_irqsave, &qcom_tzmem_chunks_lock) {
++		chunk = radix_tree_lookup(&qcom_tzmem_chunks,
++					  (unsigned long)vaddr);
++		if (chunk && chunk->quarantined)
++			return;
+ 		chunk = radix_tree_delete_item(&qcom_tzmem_chunks,
+ 					       (unsigned long)vaddr, NULL);
++	}
+ 
+ 	if (!chunk) {
+ 		WARN(1, "Virtual address %p not owned by TZ memory allocator",
