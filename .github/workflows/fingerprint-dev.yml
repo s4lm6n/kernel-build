@@ -1,0 +1,160 @@
+name: Build SDM845 Fingerprint Development Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Exact kernel commit (40 hexadecimal characters)
+        default: '66dd9d192e35c9450b75129c644557e88c1bffad'
+        required: true
+        type: string
+      apply_patch:
+        description: Apply patches/fingerprint-dev.patch
+        default: false
+        type: boolean
+      lock_debug:
+        description: Enable lockdep and mutex debugging
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    env:
+      ARCH: arm64
+      LOCALVERSION: '-sdm845-fpc-${{ github.run_id }}-${{ github.run_attempt }}'
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      KBUILD_BUILD_USER: github
+      KBUILD_BUILD_HOST: kernel-builder
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git bc bison flex build-essential \
+            libssl-dev libelf-dev dwarves cpio rsync fakeroot debhelper \
+            debhelper-compat libdw-dev ccache kmod zstd xz-utils \
+            libncurses-dev device-tree-compiler python3
+
+      - name: Fetch exact kernel commit
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          git init linux
+          git -C linux remote add origin https://codeberg.org/magdesign/linux.git
+          git -C linux fetch --depth=1 origin "$COMMIT"
+          git -C linux checkout --detach FETCH_HEAD
+          test "$(git -C linux rev-parse HEAD)" = "$COMMIT"
+          test -z "$(git -C linux status --porcelain)"
+
+      - name: Apply reviewed fingerprint patch
+        if: ${{ inputs.apply_patch }}
+        working-directory: linux
+        run: |
+          PATCH="$GITHUB_WORKSPACE/patches/fingerprint-dev.patch"
+          test -s "$PATCH"
+          git apply --check "$PATCH"
+          git apply --index "$PATCH"
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: fpc-arm64-${{ inputs.commit }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fpc-arm64-${{ inputs.commit }}-
+            fpc-arm64-
+
+      - name: Configure development kernel
+        working-directory: linux
+        env:
+          LOCK_DEBUG: ${{ inputs.lock_debug }}
+        run: |
+          make sdm845_magi_defconfig
+          # Keep the source tree's own version suffixes and security defaults.
+          scripts/config --disable LOCALVERSION_AUTO
+          scripts/config --set-str LOCALVERSION ''
+          if [[ "$LOCK_DEBUG" == true ]]; then
+            scripts/config --enable DEBUG_KERNEL \
+              --enable PROVE_LOCKING --enable DEBUG_MUTEXES
+          fi
+          make olddefconfig
+          if [[ "$LOCK_DEBUG" == true ]]; then
+            grep -qx 'CONFIG_LOCKDEP=y' .config
+            grep -qx 'CONFIG_PROVE_LOCKING=y' .config
+            grep -qx 'CONFIG_DEBUG_MUTEXES=y' .config
+          fi
+          grep -E 'CONFIG_(QCOM_SCM|QCOM_QSEECOM|QCOM_TZMEM|LOCKDEP|PROVE_LOCKING|DEBUG_MUTEXES|LOCK_DOWN_KERNEL_FORCE)' .config || true
+
+      - name: Record build provenance
+        working-directory: linux
+        run: |
+          VERSION=$(make -s kernelrelease)
+          [[ "$VERSION" == *"$LOCALVERSION"* ]]
+          echo "KERNEL_VERSION=$VERSION" >> "$GITHUB_ENV"
+          git diff --binary HEAD -- > ../kernel-source.diff
+          {
+            echo "Kernel: $VERSION"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Compiler: $(gcc --version | head -1)"
+            echo "Architecture: $(uname -m)"
+            echo "Workflow commit: $GITHUB_SHA"
+            echo "Source diff SHA256: $(sha256sum ../kernel-source.diff | cut -d ' ' -f 1)"
+            echo "Config SHA256: $(sha256sum .config | cut -d ' ' -f 1)"
+            echo 'Source status:'
+            git status --short --untracked-files=all
+          } | tee ../build-info.txt
+          cat ../build-info.txt >> "$GITHUB_STEP_SUMMARY"
+          ccache --zero-stats
+
+      - name: Build Debian packages
+        working-directory: linux
+        run: |
+          make -j"$(nproc)" CC='ccache gcc' bindeb-pkg 2>&1 | tee ../build.log
+
+      - name: Prepare artifacts
+        run: |
+          mkdir -p artifacts
+          find . -maxdepth 1 -type f \
+            \( -name 'linux-image-*_arm64.deb' -o -name 'linux-headers-*_arm64.deb' \) \
+            ! -name '*-dbg_*' ! -name '*-dbgsym_*' -exec cp -v {} artifacts/ \;
+          compgen -G 'artifacts/linux-image-*.deb' >/dev/null
+          compgen -G 'artifacts/linux-headers-*.deb' >/dev/null
+          cp linux/.config artifacts/kernel.config
+          cp build-info.txt kernel-source.diff artifacts/
+          (cd artifacts && sha256sum *.deb kernel.config build-info.txt kernel-source.diff > SHA256SUMS)
+
+      - name: Upload development kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.KERNEL_VERSION }}
+          path: artifacts/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fingerprint-build-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build.log
+            build-info.txt
+            kernel-source.diff
+            linux/.config
+          if-no-files-found: ignore
+          retention-days: 7
