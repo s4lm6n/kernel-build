@@ -2417,10 +2417,10 @@ index 629d6d5326b42bff091859876e9595aee8b331e0..ca8b9b6fb43c9815772b3d91c91c5b7a
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac845b374463be46d4705727aa83bbd046f2924d
+index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f49a5519a8
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,1794 @@
+@@ -0,0 +1,1799 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -3423,7 +3423,7 @@ index 0000000000000000000000000000000000000000..ac845b374463be46d4705727aa83bbd0
 + * through a freed function pointer from the secure world is worse, and there
 + * is no third option while TZ can still name it.
 + */
-+static void qseecom_tee_listener_release(struct qseecom_tee *qtee,
++static int qseecom_tee_listener_release(struct qseecom_tee *qtee,
 +					 struct qseecom_tee_listener *listener)
 +{
 +	int ret;
@@ -3433,12 +3433,13 @@ index 0000000000000000000000000000000000000000..ac845b374463be46d4705727aa83bbd0
 +		dev_err(qtee->dev,
 +			"listener %u: deregistration failed (%d), leaking it -- TZ can still reach it\n",
 +			listener->scm.id, ret);
-+		return;
++		return ret;
 +	}
 +
 +	qcom_tzmem_free(listener->buf);
 +	tee_shm_put(listener->shm);
 +	kfree(listener);
++	return 0;
 +}
 +
 +static int qseecom_tee_supp_recv(struct tee_context *ctx, u32 *func,
@@ -3909,6 +3910,32 @@ index 0000000000000000000000000000000000000000..ac845b374463be46d4705727aa83bbd0
 +
 +}
 +
++/* The ID must still resolve to the exact object validated by the caller. */
++static int qseecom_listener_buffer(struct tee_context *ctx, struct qseecom_tee *qtee,
++				   struct qseecom_tee_listener *listener,
++				   struct tee_shm *shm, size_t len)
++{
++	struct tee_shm *held = tee_shm_get_from_id(ctx, tee_shm_get_id(shm));
++
++	if (IS_ERR(held))
++		return PTR_ERR(held);
++	if (!held)
++		return -EINVAL;
++	if (held != shm) {
++		tee_shm_put(held);
++		return -ESTALE;
++	}
++	/* Keep secure and userspace mappings separate. */
++	listener->buf = qcom_tzmem_alloc(qtee->mempool, len, GFP_KERNEL);
++	if (!listener->buf) {
++		tee_shm_put(held);
++		return -ENOMEM;
++	}
++	listener->shm = held;
++	listener->len = len;
++	return 0;
++}
++
 +/*
 + * Sessions on the privileged device are one of two things, told apart by the
 + * type of the first parameter:
@@ -3971,30 +3998,12 @@ index 0000000000000000000000000000000000000000..ac845b374463be46d4705727aa83bbd0
 +	if (!listener)
 +		return -ENOMEM;
 +
-+	/* Held until the listener is withdrawn, so TZ's buffer cannot vanish. */
-+	if (!tee_shm_get_from_id(ctx, tee_shm_get_id(shm))) {
++	ret = qseecom_listener_buffer(ctx, qtee, listener, shm, param[1].u.memref.size);
++	if (ret) {
 +		kfree(listener);
-+		return -EINVAL;
++		return ret;
 +	}
-+
-+	listener->len = param[1].u.memref.size;
-+
-+	/*
-+	 * What gets registered with TZ is this buffer, not the supplicant's.
-+	 * The secure world requires memory it can reach, and it must not be
-+	 * memory user space has mapped: the two would be aliased with
-+	 * different cacheability and neither side would reliably see the
-+	 * other's writes.
-+	 */
-+	listener->buf = qcom_tzmem_alloc(qtee->mempool, listener->len,
-+					 GFP_KERNEL);
-+	if (!listener->buf) {
-+		kfree(listener);
-+		return -ENOMEM;
-+	}
-+
 +	listener->qtee = qtee;
-+	listener->shm = shm;
 +	listener->scm.id = id;
 +	listener->scm.sb = listener->buf;
 +	listener->scm.sb_len = listener->len;
@@ -4033,7 +4042,6 @@ index 0000000000000000000000000000000000000000..ac845b374463be46d4705727aa83bbd0
 +	struct qseecom_tee_listener *listener;
 +	struct qseecom_tee_session *sess;
 +	u32 app_id, app_gen;
-+	int ret;
 +
 +	mutex_lock(&ctxdata->mutex);
 +	sess = qseecom_tee_session_find(ctxdata, session);
@@ -4061,10 +4069,7 @@ index 0000000000000000000000000000000000000000..ac845b374463be46d4705727aa83bbd0
 +	 * answer holds the lock this needs. A supplicant that answers before
 +	 * closing never sees it.
 +	 */
-+	qseecom_tee_listener_release(ctxdata->qtee, listener);
-+	ret = 0;
-+
-+	return ret;
++	return qseecom_tee_listener_release(ctxdata->qtee, listener);
 +}
 +
 +static void qseecom_tee_get_version(struct tee_device *teedev,
