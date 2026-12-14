@@ -2417,10 +2417,10 @@ index 629d6d5326b42bff091859876e9595aee8b331e0..ca8b9b6fb43c9815772b3d91c91c5b7a
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874532fd3d2
+index 0000000000000000000000000000000000000000..ac845b374463be46d4705727aa83bbd046f2924d
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,1941 @@
+@@ -0,0 +1,1794 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -2554,12 +2554,6 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 + * @mempool:     TZ memory. Kernel-only: everything TZ reads or writes is
 + *               staged through here, and none of it is ever mapped to user
 + *               space.
-+ * @apps_lock:   Protects @apps and @next_app_gen.
-+ * @next_app_gen: Counter stamped into each registry entry, so a session can
-+ *               tell the application it was opened on from a later one that
-+ *               TZ gave the same ID.
-+ * @apps:        Applications this driver loaded, since TZ will not resolve
-+ *               them by name afterwards.
 + * @supp:        Supplicant state.
 + */
 +struct qseecom_tee {
@@ -2569,9 +2563,6 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	struct tee_shm_pool *pool;
 +	struct qcom_tzmem_pool *mempool;
 +	struct qseecom_tee_supp supp;
-+	struct mutex apps_lock;
-+	u32 next_app_gen;
-+	struct list_head apps;
 +};
 +
 +/**
@@ -2617,29 +2608,6 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	u32 app_id;
 +	u32 app_gen;
 +	struct qseecom_tee_listener *listener;
-+};
-+
-+/**
-+ * struct qseecom_tee_app - An application this driver loaded.
-+ * @node:   Entry in the driver's registry.
-+ * @app_id: What TZ called it.
-+ * @gen:    Generation, distinguishing this entry from a later one that TZ
-+ *          happened to give the same @app_id.
-+ * @users:  Sessions referring to this application. The last one out unloads
-+ *          it; no session owns it.
-+ * @name:   What it is called.
-+ *
-+ * Kept because TZ will not tell us again: qcom_scm_qseecom_app_get_id()
-+ * resolves only applications the boot chain loaded, and returns -ENOENT for
-+ * one we loaded ourselves even while it is running and answering commands.
-+ * So the driver has to remember.
-+ */
-+struct qseecom_tee_app {
-+	struct list_head node;
-+	u32 app_id;
-+	u32 gen;
-+	unsigned int users;
-+	char name[QSEECOM_TEE_MAX_APP_NAME];
 +};
 +
 +/**
@@ -2749,67 +2717,101 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	return pool;
 +}
 +
-+/*
-+ * Resolve an application by name and take a reference to it.
-+ *
-+ * An application is not owned by whoever loaded it. It stays loaded for as long
-+ * as something refers to it and is unloaded when the last reference goes, which
-+ * is the shape amdtee settled on and the only one that survives a client dying
-+ * without closing anything: a reference tied to a session is dropped by the
-+ * teardown path no matter how the context goes away, whereas an owner that has
-+ * to close explicitly leaves the application stranded when it crashes.
++/* One built-in Beryllium transport. Keep uncertain ownership across rebind.
++ * Never hold this lock over SCM, which may wait for a listener.
 + */
-+static u32 qseecom_tee_app_get(struct qseecom_tee *qtee, const char *name,
-+			       u32 *gen)
++enum fpc_app_phase {
++	FPC_EMPTY, FPC_LOADING, FPC_ACTIVE, FPC_STOPPING, FPC_BLOCKED
++};
++
++static DEFINE_MUTEX(fpc_owner_lock);
++static struct {
++	enum fpc_app_phase phase;
++	struct qseecom_tee *device;
++	u32 id, generation, users;
++} fpc_owner;
++
++static int fpc_app_load(struct qseecom_tee *qtee, void *image, size_t mdt,
++			size_t size, u32 *id, u32 *gen)
 +{
-+	struct qseecom_tee_app *app;
-+	u32 app_id = 0;
++	int ret;
 +
-+	guard(mutex)(&qtee->apps_lock);
-+
-+	list_for_each_entry(app, &qtee->apps, node) {
-+		if (!strcmp(app->name, name)) {
-+			app_id = app->app_id;
-+			*gen = app->gen;
-+			app->users++;
-+			break;
-+		}
++	mutex_lock(&fpc_owner_lock);
++	if (fpc_owner.phase != FPC_EMPTY) {
++		ret = fpc_owner.phase == FPC_BLOCKED ? -EIO : -EBUSY;
++		goto out;
 +	}
++	if (fpc_owner.generation == U32_MAX) {
++		ret = -EOVERFLOW;
++		goto out;
++	}
++	fpc_owner.phase = FPC_LOADING;
++	mutex_unlock(&fpc_owner_lock);
 +
-+	return app_id;
++	ret = qcom_scm_qseecom_app_load(image, mdt, size, id);
++	mutex_lock(&fpc_owner_lock);
++	if (ret || !*id) {
++		fpc_owner.phase = FPC_BLOCKED;
++		ret = ret ?: -EPROTO;
++		goto out;
++	}
++	fpc_owner.device = qtee;
++	fpc_owner.id = *id;
++	*gen = ++fpc_owner.generation;
++	fpc_owner.users = 1;
++	fpc_owner.phase = FPC_ACTIVE;
++out:
++	mutex_unlock(&fpc_owner_lock);
++	return ret;
 +}
 +
-+/*
-+ * Drop a reference, unloading the application when the last one goes.
-+ *
-+ * gen 0 means the boot chain loaded it: this driver has no registry entry for
-+ * it, does not own it, and must not unload it.
++/* An open resolves the current local instance. An invoke must match both
++ * fields captured from its session before it can acquire a transient pin.
 + */
-+static void qseecom_tee_app_put(struct qseecom_tee *qtee, u32 app_id, u32 gen)
++static int fpc_app_get(struct qseecom_tee *qtee, u32 *id, u32 *gen, bool invoke)
 +{
-+	struct qseecom_tee_app *app;
++	guard(mutex)(&fpc_owner_lock);
 +
-+	if (!gen)
-+		return;
++	if (fpc_owner.phase != FPC_ACTIVE || fpc_owner.device != qtee)
++		return -ENOENT;
++	if (invoke && (*id != fpc_owner.id || *gen != fpc_owner.generation))
++		return -ESTALE;
++	if (fpc_owner.users == U32_MAX)
++		return -EOVERFLOW;
++	fpc_owner.users++;
++	*id = fpc_owner.id;
++	*gen = fpc_owner.generation;
++	return 0;
++}
 +
-+	guard(mutex)(&qtee->apps_lock);
++static int qseecom_tee_app_put(struct qseecom_tee *qtee, u32 id, u32 gen)
++{
++	int ret = 0;
 +
-+	list_for_each_entry(app, &qtee->apps, node) {
-+		if (app->app_id != app_id || app->gen != gen)
-+			continue;
-+
-+		if (--app->users)
-+			return;
-+
-+		if (qcom_scm_qseecom_app_shutdown(app_id))
-+			dev_err(qtee->dev,
-+				"app %u could not be unloaded and is stuck until reboot\n",
-+				app_id);
-+
-+		list_del(&app->node);
-+		kfree(app);
-+		return;
++	mutex_lock(&fpc_owner_lock);
++	if (fpc_owner.phase != FPC_ACTIVE || fpc_owner.device != qtee ||
++	    fpc_owner.id != id || fpc_owner.generation != gen || !fpc_owner.users) {
++		ret = -ESTALE;
++		goto out;
 +	}
++	if (--fpc_owner.users)
++		goto out;
++	fpc_owner.phase = FPC_STOPPING;
++	mutex_unlock(&fpc_owner_lock);
++
++	ret = qcom_scm_qseecom_app_shutdown(id);
++	mutex_lock(&fpc_owner_lock);
++	fpc_owner.device = NULL;
++	if (ret) {
++		fpc_owner.phase = FPC_BLOCKED;
++		pr_err("fpcber shutdown failed (%d), blocked until reboot\n", ret);
++	} else {
++		fpc_owner.id = 0;
++		fpc_owner.phase = FPC_EMPTY;
++	}
++out:
++	mutex_unlock(&fpc_owner_lock);
++	return ret;
 +}
 +
 +/* Context handling. */
@@ -2896,91 +2898,15 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	sess->listener = listener;
 +
 +	mutex_lock(&ctxdata->mutex);
++	if (ctxdata->next_session_id == U32_MAX) {
++		mutex_unlock(&ctxdata->mutex);
++		kfree(sess);
++		return -EOVERFLOW;
++	}
 +	sess->id = ++ctxdata->next_session_id;
++	*session_id = sess->id;
 +	list_add_tail(&sess->node, &ctxdata->sessions);
 +	mutex_unlock(&ctxdata->mutex);
-+
-+	*session_id = sess->id;
-+
-+	return 0;
-+}
-+
-+/* Applications this driver loaded, since TZ will not look them up by name. */
-+/*
-+ * Is the application a session was opened against still the same one?
-+ *
-+ * TZ hands out application ids as small integers and reuses them, so an id on
-+ * its own does not identify anything for longer than the application lives.
-+ * Sessions therefore record the generation of the registry entry they resolved,
-+ * and a generation is never reused. gen 0 means the session named an
-+ * application the boot chain loaded, which this driver cannot unload and which
-+ * therefore cannot be replaced underneath it.
-+ */
-+static bool qseecom_tee_app_current(struct qseecom_tee *qtee, u32 app_id,
-+				    u32 gen)
-+{
-+	struct qseecom_tee_app *app;
-+
-+	if (!gen)
-+		return true;
-+
-+	guard(mutex)(&qtee->apps_lock);
-+
-+	list_for_each_entry(app, &qtee->apps, node)
-+		if (app->app_id == app_id)
-+			return app->gen == gen;
-+
-+	return false;
-+}
-+
-+static int qseecom_tee_app_remember(struct qseecom_tee *qtee, const char *name,
-+				    u32 app_id, u32 *gen)
-+{
-+	struct qseecom_tee_app *app, *old;
-+
-+	app = kzalloc_obj(*app);
-+	if (!app)
-+		return -ENOMEM;
-+
-+	app->app_id = app_id;
-+	app->users = 1;
-+	strscpy(app->name, name, sizeof(app->name));
-+
-+	mutex_lock(&qtee->apps_lock);
-+
-+	/* gen 0 means "boot-loaded, cannot be replaced"; never hand it out. */
-+	do {
-+		app->gen = ++qtee->next_app_gen;
-+	} while (!app->gen);
-+
-+	if (gen)
-+		*gen = app->gen;
-+
-+	/*
-+	 * A name identifies one application, so an existing entry under this
-+	 * name is stale -- the application it referred to is gone, whether we
-+	 * unloaded it or something else did. Replace it rather than appending,
-+	 * because lookups take the first match and a stale entry would
-+	 * otherwise shadow the live one for good, failing every command with
-+	 * an id TZ no longer knows.
-+	 *
-+	 * An id is just as identifying, and for the same reason: TZ hands out
-+	 * small integers and reuses them, so an application unloaded out of
-+	 * band and a different one loaded afterwards can arrive here sharing an
-+	 * id. Evicting on either key keeps at most one entry per id, which is
-+	 * what makes an id lookup answer about the application that holds it
-+	 * now rather than about a dead one that got there first.
-+	 */
-+	list_for_each_entry(old, &qtee->apps, node) {
-+		if (!strcmp(old->name, name) || old->app_id == app_id) {
-+			list_del(&old->node);
-+			kfree(old);
-+			break;
-+		}
-+	}
-+
-+	list_add_tail(&app->node, &qtee->apps);
-+	mutex_unlock(&qtee->apps_lock);
 +
 +	return 0;
 +}
@@ -3025,19 +2951,11 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	if (IS_ERR(va))
 +		return PTR_ERR(va);
 +
-+	if (strnlen(va, size) == size)
-+		return -EINVAL;	/* not NUL-terminated within the memref */
-+
-+	/*
-+	 * The name becomes part of a firmware path, so it must name a file and
-+	 * not a route out of the firmware directory.
-+	 */
-+	if (strchr(va, '/') || !strcmp(va, ".") || !strcmp(va, ".."))
++	if (size != sizeof("fpcber") || size > tee_shm_get_size(param->u.memref.shm) ||
++	    param->u.memref.shm_offs > tee_shm_get_size(param->u.memref.shm) - size)
 +		return -EINVAL;
-+
-+	strscpy(name, va, name_len);
-+
-+	return 0;
++	memcpy(name, va, size);
++	return memcmp(name, "fpcber", size) ? -EACCES : 0;
 +}
 +
 +static int qseecom_tee_open_session(struct tee_context *ctx,
@@ -3063,27 +2981,16 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	if (ret)
 +		return ret;
 +
-+	/*
-+	 * Applications this driver loaded are looked up in its own registry,
-+	 * because TZ will not do it: app_get_id() resolves only what the boot
-+	 * chain loaded and answers -ENOENT for ours even while they are
-+	 * running. Fall back to asking TZ for the boot-loaded ones.
-+	 */
-+	app_id = qseecom_tee_app_get(ctxdata->qtee, app_name, &app_gen);
-+	if (!app_id) {
-+		ret = qcom_scm_qseecom_app_get_id(app_name, &app_id);
-+		if (ret) {
-+			dev_dbg(ctxdata->qtee->dev,
-+				"open_session: no app '%s': %d\n", app_name,
-+				ret);
-+			return ret;
-+		}
-+	}
++	ret = fpc_app_get(ctxdata->qtee, &app_id, &app_gen, false);
++	if (ret)
++		return ret;
 +
 +	ret = qseecom_tee_session_add(ctxdata, app_id, app_gen, NULL,
 +				      &arg->session);
-+	if (ret)
++	if (ret) {
++		qseecom_tee_app_put(ctxdata->qtee, app_id, app_gen);
 +		return ret;
++	}
 +
 +	arg->ret = 0;
 +	arg->ret_origin = 0;
@@ -3093,6 +3000,7 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +
 +static int qseecom_tee_close_session(struct tee_context *ctx, u32 session)
 +{
++	int ret;
 +	struct qseecom_tee_context *ctxdata = ctx->data;
 +	struct qseecom_tee_session *sess;
 +
@@ -3105,10 +3013,9 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	if (!sess)
 +		return -EINVAL;
 +
-+	qseecom_tee_app_put(ctxdata->qtee, sess->app_id, sess->app_gen);
++	ret = qseecom_tee_app_put(ctxdata->qtee, sess->app_id, sess->app_gen);
 +	kfree(sess);
-+
-+	return 0;
++	return ret;
 +}
 +
 +/*
@@ -3254,15 +3161,6 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	if (!found)
 +		return -EINVAL;
 +
-+	/*
-+	 * The application this session names may have been unloaded since,
-+	 * and TZ reuses application ids. Without this the command would be
-+	 * delivered to whatever now holds the id -- an unprivileged client's
-+	 * request arriving at a trusted application it never opened.
-+	 */
-+	if (!qseecom_tee_app_current(ctxdata->qtee, app_id, app_gen))
-+		return -ENOENT;
-+
 +	ret = qseecom_tee_memref(&param[0], TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT,
 +				 &req, &req_size);
 +	if (ret)
@@ -3376,8 +3274,17 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +			off += plen;
 +		}
 +
++		ret = fpc_app_get(ctxdata->qtee, &app_id, &app_gen, true);
++		if (ret)
++			goto out_free;
 +		ret = qcom_scm_qseecom_app_send(app_id, b, req_size,
 +						b + req_size, rsp_size);
++		{
++			int stop = qseecom_tee_app_put(ctxdata->qtee, app_id, app_gen);
++
++			if (!ret)
++				ret = stop;
++		}
 +		if (!ret) {
 +			memcpy(rsp, b + req_size, rsp_size);
 +
@@ -3971,8 +3878,7 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	if (len < 0)
 +		ret = len;
 +	else
-+		ret = qcom_scm_qseecom_app_load(aligned, mdt_len, img_len,
-+						&app_id);
++		ret = fpc_app_load(qtee, aligned, mdt_len, img_len, &app_id, &app_gen);
 +
 +	qcom_tzmem_free(stage);
 +	qcom_tzmem_pool_free(pool);
@@ -3982,20 +3888,6 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +		dev_warn(qtee->dev, "failed to load '%s': %d\n", app_name, ret);
 +		return ret;
 +	}
-+
-+	/*
-+	 * From here the application is live in TZ. Anything that fails now has
-+	 * to put it back, because nothing else can: without a registry entry
-+	 * the name cannot even be resolved again, and TZ would refuse to load
-+	 * it a second time, leaving it stuck until a reboot.
-+	 *
-+	 * The registry entry is created holding one reference, which the
-+	 * session below takes over. If no session is created, that reference is
-+	 * what has to be given back.
-+	 */
-+	ret = qseecom_tee_app_remember(qtee, app_name, app_id, &app_gen);
-+	if (ret)
-+		goto err_shutdown;
 +
 +	ret = qseecom_tee_session_add(ctxdata, app_id, app_gen, NULL,
 +				      &arg->session);
@@ -4015,12 +3907,6 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	release_firmware(fw);
 +	return ret;
 +
-+err_shutdown:
-+	if (qcom_scm_qseecom_app_shutdown(app_id))
-+		dev_err(qtee->dev,
-+			"app %u loaded but could not be unloaded after a failed load; it is stuck until reboot\n",
-+			app_id);
-+	return ret;
 +}
 +
 +/*
@@ -4166,26 +4052,8 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	app_gen = sess->app_gen;
 +	kfree(sess);
 +
-+	/*
-+	 * A load session holds a reference like any other, so closing it gives
-+	 * that reference back rather than unloading outright. The application
-+	 * goes when the last reference does -- which may be this one, and may
-+	 * not: a client can be using it on the other device.
-+	 *
-+	 * Nothing owns an application, deliberately. TZ refuses a second load
-+	 * of one already loaded and only a reboot clears it, so an owner that
-+	 * has to close explicitly strands the application every time it
-+	 * crashes. A reference dropped by the teardown path cannot be skipped.
-+	 *
-+	 * Sessions do not survive the application either. Each records the
-+	 * generation of the registry entry it resolved, and an invoke
-+	 * revalidates that, so a session naming an application that has since
-+	 * gone fails rather than addressing whatever now holds the reused id.
-+	 */
-+	if (!listener) {
-+		qseecom_tee_app_put(ctxdata->qtee, app_id, app_gen);
-+		return 0;
-+	}
++	if (!listener)
++		return qseecom_tee_app_put(ctxdata->qtee, app_id, app_gen);
 +
 +	/*
 +	 * Withdrawing a listener that has a request outstanding will block
@@ -4273,12 +4141,7 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +	if (ret)
 +		return ret;
 +
-+	ret = devm_mutex_init(dev, &qtee->apps_lock);
-+	if (ret)
-+		return ret;
-+
 +	init_waitqueue_head(&qtee->supp.wq);
-+	INIT_LIST_HEAD(&qtee->apps);
 +
 +	qtee->mempool = devm_qcom_tzmem_pool_new(dev, &pool_config);
 +	if (IS_ERR(qtee->mempool))
@@ -4331,21 +4194,11 @@ index 0000000000000000000000000000000000000000..c6afbbbc35264e0037f6815574681874
 +static void qseecom_tee_remove(struct platform_device *pdev)
 +{
 +	struct qseecom_tee *qtee = platform_get_drvdata(pdev);
-+	struct qseecom_tee_app *app, *tmp;
 +
 +	tee_device_unregister(qtee->supp_teedev);
 +	tee_device_unregister(qtee->teedev);
 +	tee_shm_pool_free(qtee->pool);
 +
-+	/*
-+	 * The applications themselves stay loaded in TZ -- nothing here asks
-+	 * for them to be shut down, since something else may be using them.
-+	 * Only our record of them goes away.
-+	 */
-+	list_for_each_entry_safe(app, tmp, &qtee->apps, node) {
-+		list_del(&app->node);
-+		kfree(app);
-+	}
 +}
 +
 +static struct platform_driver qseecom_tee_driver = {
