@@ -1,14 +1,15 @@
 diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
-index 54b9abf..7317226 100644
+index 54b9abf..31fdc91 100644
 --- a/drivers/firmware/qcom/Kconfig
 +++ b/drivers/firmware/qcom/Kconfig
-@@ -75,4 +75,19 @@ config QCOM_QSEECOM_UEFISECAPP
+@@ -75,4 +75,20 @@ config QCOM_QSEECOM_UEFISECAPP
  	  Select Y here to provide access to EFI variables on the aforementioned
  	  platforms.
  
 +config QCOM_BERYLLIUM_FPC_TEST
 +	bool "Experimental Poco F1 fingerprint electrical test driver"
 +	depends on ARCH_QCOM && OF && GPIOLIB && COMMON_CLK
++	depends on QCOM_QSEECOM && FW_LOADER
 +	default y
 +	help
 +	  Development-only GPIO, clock and interrupt control for the Poco F1
@@ -17,7 +18,7 @@ index 54b9abf..7317226 100644
 +	  The sensor is not automatically powered on at probe. A root-only
 +	  diagnostic can check the fpcber firmware snapshot without loading it
 +	  into TrustZone. The lifecycle state is shared with electrical controls;
-+	  no live trusted application backend is enabled.
++	  a compile-only application backend has no activation path.
 +
 +	  Enabled by default only in this experimental development patch.
 +
@@ -31,6 +32,23 @@ index 74c6558..9e0af9f 100644
  obj-$(CONFIG_QCOM_PAS)		+= qcom_pas.o
  obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
 +obj-$(CONFIG_QCOM_BERYLLIUM_FPC_TEST) += qcom_beryllium_fpc_test.o
+diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
+new file mode 100644
+index 0000000..62bcf73
+--- /dev/null
++++ b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef QCOM_BERYLLIUM_FPC_BACKEND_H
++#define QCOM_BERYLLIUM_FPC_BACKEND_H
++#include <linux/types.h>
++/* Private built-in interface. No EXPORT_SYMBOL or userspace dispatch. */
++bool qcom_scm_fpc_transport_allowed(void);
++int qcom_scm_fpc_start(void *image, size_t mdt_len, size_t image_len, u32 *id);
++int qcom_scm_fpc_stop(u32 id);
++void qcom_tzmem_quarantine(void *vaddr);
++int qcom_tzmem_validate_range(void *vaddr, size_t size, phys_addr_t *paddr);
++#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h b/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h
 new file mode 100644
 index 0000000..9eda713
@@ -183,27 +201,31 @@ index 0000000..9eda713
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_test.c b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
 new file mode 100644
-index 0000000..d474d65
+index 0000000..ad1d85c
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,731 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Poco F1 fingerprint electrical-control test driver.
 + * Based on fpc1020_platform_tee.c supplied by the user.
 + * Original driver copyright (c) 2015 Fingerprint Cards AB
 + * <tech@fingerprints.com>.
-+ * GPIO and clock control only; no SPI transfers or TrustZone calls.
++ * GPIO and clock diagnostics. A compile-only transport port has no
++ * activation path; no SPI transfers or live TrustZone calls.
 + */
 +#include <linux/atomic.h>
 +#include <linux/clk.h>
 +#include <linux/delay.h>
 +#include <linux/elf.h>
 +#include <linux/firmware.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/firmware/qcom/qcom_tzmem.h>
 +#include <linux/device.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/interrupt.h>
 +#include <linux/module.h>
++#include <linux/mm.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
@@ -214,6 +236,7 @@ index 0000000..d474d65
 +#include <linux/sysfs.h>
 +
 +#include "qcom_beryllium_fpc_lifecycle.h"
++#include "qcom_beryllium_fpc_backend.h"
 +
 +struct fpc1020_data {
 +	struct device *dev;
@@ -223,6 +246,11 @@ index 0000000..d474d65
 +	struct mutex lock;
 +	/* Same lock for lifecycle and all electrical control operations. */
 +	struct fpc_lifecycle lifecycle;
++	struct qcom_tzmem_pool *image_pool, *io_pool;
++	void *image_base, *image, *io;
++	size_t mdt_len, image_len;
++	unsigned int next;
++	u32 hwid;
 +	struct clk_bulk_data clocks[2];
 +	bool clocks_enabled;
 +	atomic64_t irq_count;
@@ -496,6 +524,263 @@ index 0000000..d474d65
 +	return ret;
 +}
 +
++/* Compile-only port: the existing firmware loader and the Wrobelda
++ * staging algorithm, with the Stage 3B lifecycle and TZMEM ownership rules.
++ * All callbacks require f->lock. No sysfs/ioctl dispatch is added.
++ */
++#define FPC_IO_SIZE (SZ_4K + 128)
++#define FPC_IMAGE_ALIGN SZ_4M
++
++static void fpc_backend_release(void *ctx)
++{
++	struct fpc1020_data *f = ctx;
++
++	lockdep_assert_held(&f->lock);
++	if (f->io)
++		qcom_tzmem_free(f->io);
++	if (f->io_pool)
++		qcom_tzmem_pool_free(f->io_pool);
++	if (f->image_base)
++		qcom_tzmem_free(f->image_base);
++	if (f->image_pool)
++		qcom_tzmem_pool_free(f->image_pool);
++	f->io = f->image = f->image_base = NULL;
++	f->io_pool = f->image_pool = NULL;
++	f->mdt_len = f->image_len = 0;
++	f->next = f->hwid = 0;
++}
++
++static int fpc_backend_prepare(void *ctx)
++{
++	struct fpc1020_data *f = ctx;
++	struct qcom_tzmem_pool_config config = {
++		.policy = QCOM_TZMEM_POLICY_STATIC,
++	};
++	void *snapshot;
++	phys_addr_t phys, aligned, io_phys;
++	size_t stage_len, offset;
++	u16 count;
++	int ret;
++
++	lockdep_assert_held(&f->lock);
++	if (!qcom_scm_fpc_transport_allowed())
++		return -EOPNOTSUPP;
++	ret = fpc_snapshot_firmware(f->dev, &snapshot, &f->mdt_len,
++				    &f->image_len, &count);
++	if (ret)
++		return ret;
++	/* This FPC protocol uses 32-bit addresses and the observed ELF32 image. */
++	if (((u8 *)snapshot)[EI_CLASS] != ELFCLASS32) {
++		ret = -EINVAL;
++		goto fail;
++	}
++	stage_len = PAGE_ALIGN(f->image_len) + FPC_IMAGE_ALIGN;
++	config.initial_size = config.max_size = stage_len;
++	f->image_pool = qcom_tzmem_pool_new(&config);
++	if (IS_ERR(f->image_pool)) {
++		ret = PTR_ERR(f->image_pool);
++		f->image_pool = NULL;
++		goto fail;
++	}
++	f->image_base = qcom_tzmem_alloc(f->image_pool, stage_len, GFP_KERNEL);
++	if (!f->image_base) {
++		ret = -ENOMEM;
++		goto fail;
++	}
++	ret = qcom_tzmem_validate_range(f->image_base, stage_len, &phys);
++	if (ret)
++		goto fail;
++	if (phys > U32_MAX - (FPC_IMAGE_ALIGN - 1)) {
++		ret = -EOVERFLOW;
++		goto fail;
++	}
++	aligned = ALIGN(phys, FPC_IMAGE_ALIGN);
++	offset = aligned - phys;
++	if (offset > stage_len || f->image_len > stage_len - offset ||
++	    aligned > U32_MAX - (f->image_len - 1)) {
++		ret = -EOVERFLOW;
++		goto fail;
++	}
++	f->image = (u8 *)f->image_base + offset;
++	memcpy(f->image, snapshot, f->image_len);
++
++	config.initial_size = config.max_size = PAGE_ALIGN(FPC_IO_SIZE);
++	f->io_pool = qcom_tzmem_pool_new(&config);
++	if (IS_ERR(f->io_pool)) {
++		ret = PTR_ERR(f->io_pool);
++		f->io_pool = NULL;
++		goto fail;
++	}
++	f->io = qcom_tzmem_alloc(f->io_pool, FPC_IO_SIZE, GFP_KERNEL);
++	if (!f->io) {
++		ret = -ENOMEM;
++		goto fail;
++	}
++	ret = qcom_tzmem_validate_range(f->io, FPC_IO_SIZE, &io_phys);
++	if (ret)
++		goto fail;
++	if (io_phys > U32_MAX - (FPC_IO_SIZE - 1)) {
++		ret = -EOVERFLOW;
++		goto fail;
++	}
++	memset(f->io, 0, FPC_IO_SIZE);
++	kvfree(snapshot);
++	return 0;
++fail:
++	kvfree(snapshot);
++	fpc_backend_release(f);
++	return ret;
++}
++
++static enum fpc_backend_result fpc_backend_lookup(void *ctx)
++{
++	struct fpc1020_data *f = ctx;
++	u32 id = 0;
++	int ret;
++
++	lockdep_assert_held(&f->lock);
++	if (!qcom_scm_fpc_transport_allowed())
++		return FPC_NOT_SUBMITTED;
++	ret = qcom_scm_qseecom_app_get_id("fpcber", &id);
++	if (!ret && id)
++		return FPC_PRESENT;
++	if (ret == -ENOENT)
++		return FPC_NOT_VISIBLE; /* not evidence of absence */
++	return FPC_UNCERTAIN;
++}
++
++static void fpc_backend_retain(struct fpc1020_data *f)
++{
++	/* The payload is referenced by the request; retain the whole allocation. */
++	if (f->io)
++		qcom_tzmem_quarantine(f->io);
++	if (f->image_base)
++		qcom_tzmem_quarantine(f->image_base);
++}
++
++static enum fpc_backend_result fpc_backend_start(void *ctx, u32 *id)
++{
++	struct fpc1020_data *f = ctx;
++
++	lockdep_assert_held(&f->lock);
++	if (!qcom_scm_fpc_transport_allowed())
++		return FPC_NOT_SUBMITTED;
++	if (qcom_scm_fpc_start(f->image, f->mdt_len, f->image_len, id)) {
++		fpc_backend_retain(f);
++		return FPC_UNCERTAIN;
++	}
++	return FPC_STARTED;
++}
++
++static enum fpc_backend_result fpc_backend_stop(void *ctx, u32 id)
++{
++	struct fpc1020_data *f = ctx;
++
++	lockdep_assert_held(&f->lock);
++	if (qcom_scm_fpc_stop(id)) {
++		fpc_backend_retain(f);
++		return FPC_UNCERTAIN;
++	}
++	return FPC_STOPPED;
++}
++
++static const struct fpc_lifecycle_ops fpc_backend_ops = {
++	.prepare = fpc_backend_prepare,
++	.lookup = fpc_backend_lookup,
++	.start = fpc_backend_start,
++	.stop = fpc_backend_stop,
++	.release = fpc_backend_release,
++};
++
++/* No callers until both machine validation and ownership are established. */
++static int __maybe_unused fpc_backend_begin(struct fpc1020_data *f,
++		const void *owner)
++{
++	lockdep_assert_held(&f->lock);
++	if (!qcom_scm_fpc_transport_allowed())
++		return -EOPNOTSUPP;
++	if (!f->prepared)
++		return -EHOSTDOWN;
++	return fpc_lifecycle_begin(&f->lifecycle, &fpc_backend_ops, f, owner);
++}
++
++static int __maybe_unused fpc_backend_end(struct fpc1020_data *f,
++		const void *owner)
++{
++	lockdep_assert_held(&f->lock);
++	return fpc_lifecycle_end(&f->lifecycle, &fpc_backend_ops, f, owner);
++}
++
++/* Fixed presence-only sequence from the tested cycle/session.inc. No raw
++ * command numbers, application IDs or addresses accepted from userspace.
++ * A future event loop must wait for IRQs between the relevant steps; this
++ * helper does not claim to perform that event loop or authentication.
++ */
++struct fpc_presence_reply {
++	u32 stage, hwid;
++	s32 transport_status, ta_status;
++};
++
++static int __maybe_unused fpc_backend_next(struct fpc1020_data *f,
++		const void *owner, struct fpc_presence_reply *reply)
++{
++	static const u32 stages[] = { 0, 5, 6, 3, 2, 1 };
++	__le32 *payload, *req, *rsp;
++	phys_addr_t phys;
++	int ret;
++
++	lockdep_assert_held(&f->lock);
++	if (!qcom_scm_fpc_transport_allowed())
++		return -EOPNOTSUPP;
++	if (f->lifecycle.state == FPC_QUARANTINED)
++		return -ESHUTDOWN;
++	if (f->lifecycle.state != FPC_ACTIVE || !f->lifecycle.lease ||
++	    !f->lifecycle.id || !f->prepared)
++		return -ENODEV;
++	if (!owner || f->lifecycle.owner != owner)
++		return -EPERM;
++	if (!reply || !f->io || f->next >= ARRAY_SIZE(stages))
++		return -EINVAL;
++	memset(reply, 0, sizeof(*reply));
++	ret = qcom_tzmem_validate_range(f->io, FPC_IO_SIZE, &phys);
++	if (ret || phys > U32_MAX - (FPC_IO_SIZE - 1))
++		goto uncertain;
++	payload = f->io;
++	req = (void *)((u8 *)f->io + SZ_4K);
++	rsp = req + 16;
++	reply->stage = stages[f->next];
++	if (reply->stage == 6)
++		memset(payload + 3, 0, 76);
++	payload[0] = cpu_to_le32(10);
++	payload[1] = cpu_to_le32(reply->stage);
++	payload[2] = cpu_to_le32(U32_MAX);
++	memset(req, 0, 64);
++	memset(rsp, 0, 64);
++	req[0] = cpu_to_le32(SZ_4K);
++	req[1] = cpu_to_le32(lower_32_bits(phys));
++	rsp[0] = cpu_to_le32(U32_MAX);
++	ret = qcom_scm_qseecom_app_send(f->lifecycle.id, req, 64, rsp, 64);
++	if (ret)
++		goto uncertain;
++	reply->transport_status = (s32)le32_to_cpu(rsp[0]);
++	reply->ta_status = (s32)le32_to_cpu(payload[2]);
++	if (reply->stage == 6)
++		f->hwid = le32_to_cpu(payload[3]) & 0xffff;
++	reply->hwid = f->hwid;
++	if (reply->transport_status ||
++	    (reply->ta_status && !(reply->stage == 1 && reply->ta_status == 1)) ||
++	    (reply->stage == 6 && f->hwid != 0x0e12)) {
++		f->next = ARRAY_SIZE(stages);
++		return -EPROTO; /* caller must end, not retry */
++	}
++	if (++f->next == ARRAY_SIZE(stages))
++		f->next = 3;
++	return 0;
++uncertain:
++	fpc_backend_retain(f);
++	return fpc_lifecycle_quarantine(&f->lifecycle);
++}
++
 +/* Explicit, root-only diagnostic; no sensor power or secure-world calls. */
 +static ssize_t firmware_info_show(struct device *dev,
 +		struct device_attribute *attr, char *buf)
@@ -669,10 +954,18 @@ index 127365a..8779b03 100644
  
  	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749..bf6b4c7 100644
+index e246749..078865a 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
-@@ -94,35 +94,11 @@ struct qcom_scm_qseecom_resp {
+@@ -36,6 +36,7 @@
+ 
+ #include "qcom_pas.h"
+ #include "qcom_scm.h"
++#include "qcom_beryllium_fpc_backend.h"
+ #include "qcom_tzmem.h"
+ 
+ static u32 download_mode;
+@@ -94,35 +95,11 @@ struct qcom_scm_qseecom_resp {
  	u64 data;
  };
  
@@ -708,7 +1001,7 @@ index e246749..bf6b4c7 100644
  enum qcom_scm_qseecom_tz_cmd_info {
  	QSEECOM_TZ_CMD_INFO_VERSION		= 3,
  };
-@@ -2007,6 +1983,9 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
+@@ -2007,6 +1984,9 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
  /* Lock for QSEECOM SCM call executions */
  static DEFINE_MUTEX(qcom_scm_qseecom_call_lock);
  
@@ -718,7 +1011,7 @@ index e246749..bf6b4c7 100644
  static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  				   struct qcom_scm_qseecom_resp *res)
  {
-@@ -2032,51 +2011,56 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+@@ -2032,51 +2012,56 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  }
  
  /**
@@ -803,7 +1096,7 @@ index e246749..bf6b4c7 100644
  }
  
  /**
-@@ -2101,7 +2085,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+@@ -2101,7 +2086,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
  	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
  	desc.args[0] = feature;
  
@@ -812,7 +1105,7 @@ index e246749..bf6b4c7 100644
  	if (ret)
  		return ret;
  
-@@ -2127,6 +2111,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2127,6 +2112,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	unsigned long app_name_len = strlen(app_name);
  	struct qcom_scm_desc desc = {};
  	struct qcom_scm_qseecom_resp res = {};
@@ -820,7 +1113,7 @@ index e246749..bf6b4c7 100644
  	int status;
  
  	if (app_name_len >= name_buf_size)
-@@ -2138,6 +2123,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2138,6 +2124,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	if (!name_buf)
  		return -ENOMEM;
  
@@ -828,7 +1121,7 @@ index e246749..bf6b4c7 100644
  	memcpy(name_buf, app_name, app_name_len);
  
  	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
-@@ -2147,7 +2133,10 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2147,7 +2134,10 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	desc.args[0] = qcom_tzmem_to_phys(name_buf);
  	desc.args[1] = app_name_len;
  
@@ -840,7 +1133,7 @@ index e246749..bf6b4c7 100644
  
  	if (status)
  		return status;
-@@ -2189,10 +2178,15 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2189,10 +2179,15 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	struct qcom_scm_desc desc = {};
  	phys_addr_t req_phys;
  	phys_addr_t rsp_phys;
@@ -858,7 +1151,7 @@ index e246749..bf6b4c7 100644
  
  	desc.owner = QSEECOM_TZ_OWNER_TZ_APPS;
  	desc.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER;
-@@ -2206,7 +2200,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2206,7 +2201,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	desc.args[3] = rsp_phys;
  	desc.args[4] = rsp_size;
  
@@ -872,11 +1165,117 @@ index e246749..bf6b4c7 100644
  
  	if (status)
  		return status;
+@@ -2276,6 +2276,105 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
+ 	{ }
+ };
+ 
++#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEST)
++/* Keep the upstream machine restriction. Beryllium is not validated yet.
++ * The presence of an SCM version response is not an authorization to load.
++ */
++bool qcom_scm_fpc_transport_allowed(void)
++{
++	return qcom_scm_is_available() &&
++		of_machine_is_compatible("xiaomi,beryllium") &&
++		of_machine_device_match(qcom_scm_qseecom_allowlist);
++}
++
++/* Adapted from Wrobelda's QSEECOM application lifecycle implementation.
++ * Private kernel client only. Firmware authentication is performed by QSEE.
++ * The caller retains the image and its pool until confirmed completion.
++ * No activation path exists in the current development platform driver.
++ */
++int qcom_scm_fpc_start(void *image, size_t mdt_len, size_t image_len, u32 *id)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {};
++	phys_addr_t phys;
++	int ret;
++
++	if (!id)
++		return -EINVAL;
++	*id = 0;
++	if (!qcom_scm_fpc_transport_allowed())
++		return -EOPNOTSUPP;
++	if (!mdt_len || mdt_len >= image_len || image_len > SZ_8M)
++		return -EINVAL;
++	mutex_lock(&qcom_scm_qseecom_call_lock);
++	if (qcom_scm_qseecom_quarantined) {
++		ret = -ESHUTDOWN;
++		goto out;
++	}
++	ret = qcom_tzmem_validate_range(image, image_len, &phys);
++	if (ret)
++		goto out;
++	if (!IS_ALIGNED(phys, SZ_4M) || phys > U32_MAX - (image_len - 1)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++	desc.cmd = QSEECOM_TZ_CMD_APP_START;
++	desc.arginfo = QCOM_SCM_ARGS(3);
++	desc.args[0] = mdt_len;
++	desc.args[1] = image_len;
++	desc.args[2] = phys;
++	ret = __qcom_scm_qseecom_call(&desc, &res);
++	/* Conservative: no retry or release on any rejected/ambiguous start. */
++	if (ret || res.result != QSEECOM_RESULT_SUCCESS ||
++	    res.resp_type != QSEECOM_SCM_RES_APP_ID ||
++	    !res.data || res.data > U32_MAX) {
++		qcom_scm_qseecom_quarantined = true;
++		qcom_tzmem_quarantine(image);
++		ret = ret ?: -EIO;
++		goto out;
++	}
++	*id = res.data;
++out:
++	mutex_unlock(&qcom_scm_qseecom_call_lock);
++	return ret;
++}
++
++/* Only the lifecycle owner may supply its locally recorded ID. */
++int qcom_scm_fpc_stop(u32 id)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {};
++	int ret;
++
++	if (!qcom_scm_fpc_transport_allowed())
++		return -EOPNOTSUPP;
++	if (!id)
++		return -EINVAL;
++	mutex_lock(&qcom_scm_qseecom_call_lock);
++	if (qcom_scm_qseecom_quarantined) {
++		ret = -ESHUTDOWN;
++		goto out;
++	}
++	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++	desc.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN;
++	desc.arginfo = QCOM_SCM_ARGS(1);
++	desc.args[0] = id;
++	ret = __qcom_scm_qseecom_call(&desc, &res);
++	/* Wrobelda documents an echoed ID. Treat an inconsistency as unknown. */
++	if (ret || res.result != QSEECOM_RESULT_SUCCESS || res.data != id) {
++		qcom_scm_qseecom_quarantined = true;
++		ret = ret ?: -EIO;
++	}
++out:
++	mutex_unlock(&qcom_scm_qseecom_call_lock);
++	return ret;
++}
++#endif
++
+ static void qcom_scm_qseecom_free(void *data)
+ {
+ 	struct platform_device *qseecom_dev = data;
 diff --git a/drivers/firmware/qcom/qcom_scm.h b/drivers/firmware/qcom/qcom_scm.h
-index 06d7508..dc2c715 100644
+index 06d7508..ec4c386 100644
 --- a/drivers/firmware/qcom/qcom_scm.h
 +++ b/drivers/firmware/qcom/qcom_scm.h
-@@ -66,6 +66,47 @@ struct qcom_scm_res {
+@@ -66,6 +66,49 @@ struct qcom_scm_res {
  	u64 result[MAX_QCOM_SCM_RETS];
  };
  
@@ -902,6 +1301,8 @@ index 06d7508..dc2c715 100644
 +
 +enum qcom_scm_qseecom_tz_cmd_app {
 +	QSEECOM_TZ_CMD_APP_SEND			= 1,
++	QSEECOM_TZ_CMD_APP_START			= 1,
++	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
 +	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
 +};
 +
