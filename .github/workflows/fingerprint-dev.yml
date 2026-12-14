@@ -96,6 +96,7 @@ jobs:
           scripts/config --enable QCOM_QSEECOM
           scripts/config --enable QCOM_BERYLLIUM_FPC_TEST
           scripts/config --enable QCOM_BERYLLIUM_FPC_TEE
+          scripts/config --enable CRYPTO_LIB_SHA256
 
           make olddefconfig
           if [[ "$LOCK_DEBUG" == true ]]; then
