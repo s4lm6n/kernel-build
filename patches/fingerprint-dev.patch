@@ -1,8 +1,8 @@
 diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
-index 54b9abfb6aadf066ec5e5b04d0834a427eb9b02e..647b82597cd9749e262f93a2a65fd25e40fcc4a8 100644
+index 54b9abfb6aadf066ec5e5b04d0834a427eb9b02e..82ae068741346a3fdc9529fbd6da4672a55ae6ab 100644
 --- a/drivers/firmware/qcom/Kconfig
 +++ b/drivers/firmware/qcom/Kconfig
-@@ -75,4 +75,29 @@ config QCOM_QSEECOM_UEFISECAPP
+@@ -75,4 +75,30 @@ config QCOM_QSEECOM_UEFISECAPP
  	  Select Y here to provide access to EFI variables on the aforementioned
  	  platforms.
  
@@ -24,6 +24,7 @@ index 54b9abfb6aadf066ec5e5b04d0834a427eb9b02e..647b82597cd9749e262f93a2a65fd25e
 +
 +config QCOM_BERYLLIUM_FPC_TEE
 +	bool "Experimental Beryllium QSEECom TEE bridge"
++	select CRYPTO_LIB_SHA256
 +	depends on QCOM_BERYLLIUM_FPC_TEST && TEE=y && QCOM_MDT_LOADER=y
 +	depends on !CPU_BIG_ENDIAN
 +	help
@@ -262,10 +263,10 @@ index 0000000000000000000000000000000000000000..3cd821f503aaa7547cee667c86318ea5
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..62bcf734b4c26af4a81f40f58203d5defaf58720
+index 0000000000000000000000000000000000000000..d813b26183998c7aaa67117f3ed34a0c20061c31
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,22 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef QCOM_BERYLLIUM_FPC_BACKEND_H
 +#define QCOM_BERYLLIUM_FPC_BACKEND_H
@@ -276,6 +277,17 @@ index 0000000000000000000000000000000000000000..62bcf734b4c26af4a81f40f58203d5de
 +int qcom_scm_fpc_stop(u32 id);
 +void qcom_tzmem_quarantine(void *vaddr);
 +int qcom_tzmem_validate_range(void *vaddr, size_t size, phys_addr_t *paddr);
++struct fpc_tee_lease {
++	struct tee_context *ctx;
++	u32 id, gen;
++};
++int fpc_tee_acquire(struct fpc_tee_lease *lease);
++int fpc_tee_release(struct fpc_tee_lease *lease, u32 id);
++bool fpc_tee_connected(const struct fpc_tee_lease *lease);
++int qcom_scm_fpc_load_owned(void *img, size_t mdt_len, size_t img_len,
++			    u32 *app_id, u32 *generation);
++int qcom_scm_fpc_stop_owned(u32 app_id, u32 generation);
++int qcom_scm_fpc_preflight(void);
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h b/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h
 new file mode 100644
@@ -443,10 +455,10 @@ index 0000000000000000000000000000000000000000..7473cec4b57b7ac0e51e34ee06f73219
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_test.c b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bde4df6d45
+index 0000000000000000000000000000000000000000..81c171c051c9c47cc1675aaf6441bd8e3ec465b0
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
-@@ -0,0 +1,1069 @@
+@@ -0,0 +1,1090 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Poco F1 fingerprint electrical-control test driver.
@@ -493,6 +505,7 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +	bool suspended;
 +	/* Same lock for lifecycle and all electrical control operations. */
 +	struct fpc_lifecycle lifecycle;
++	struct fpc_tee_lease tee_lease;
 +	struct qcom_tzmem_pool *image_pool, *io_pool;
 +	void *image_base, *image, *io;
 +	size_t mdt_len, image_len;
@@ -849,15 +862,19 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +	struct qcom_tzmem_pool_config config = {
 +		.policy = QCOM_TZMEM_POLICY_STATIC,
 +	};
++#if !IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
 +	void *snapshot;
-+	phys_addr_t phys, aligned, io_phys;
++	phys_addr_t phys, aligned;
 +	size_t stage_len, offset;
 +	u16 count;
++#endif
++	phys_addr_t io_phys;
 +	int ret;
 +
 +	lockdep_assert_held(&f->lock);
 +	if (!qcom_scm_fpc_transport_allowed())
 +		return -EOPNOTSUPP;
++#if !IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
 +	ret = fpc_snapshot_firmware(f->dev, &snapshot, &f->mdt_len,
 +				    &f->image_len, &count);
 +	if (ret)
@@ -897,6 +914,7 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +	f->image = (u8 *)f->image_base + offset;
 +	memcpy(f->image, snapshot, f->image_len);
 +
++#endif
 +	config.initial_size = config.max_size = PAGE_ALIGN(FPC_IO_SIZE);
 +	f->io_pool = qcom_tzmem_pool_new(&config);
 +	if (IS_ERR(f->io_pool)) {
@@ -917,14 +935,19 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +		goto fail;
 +	}
 +	memset(f->io, 0, FPC_IO_SIZE);
++#if !IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
 +	kvfree(snapshot);
++#endif
 +	return 0;
 +fail:
++#if !IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
 +	kvfree(snapshot);
++#endif
 +	fpc_backend_release(f);
 +	return ret;
 +}
 +
++#if !IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
 +static enum fpc_backend_result fpc_backend_lookup(void *ctx)
 +{
 +	struct fpc1020_data *f = ctx;
@@ -942,6 +965,7 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +	return FPC_UNCERTAIN;
 +}
 +
++#endif
 +static void fpc_backend_retain(struct fpc1020_data *f)
 +{
 +	/* The payload is referenced by the request; retain the whole allocation. */
@@ -951,6 +975,51 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +		qcom_tzmem_quarantine(f->image_base);
 +}
 +
++#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++static int fpc_backend_begin(struct fpc1020_data *f, const void *owner)
++{
++	struct fpc_lifecycle *s = &f->lifecycle;
++	int ret;
++
++	lockdep_assert_held(&f->lock);
++	if (!owner || !f->prepared)
++		return -EINVAL;
++	if (f->suspended || atomic_read(&f->halt) || !fpc_lifecycle_hw_allowed(s))
++		return -EBUSY;
++	ret = fpc_backend_prepare(f);
++	if (ret)
++		return ret;
++	ret = fpc_tee_acquire(&f->tee_lease);
++	if (ret) {
++		fpc_backend_release(f);
++		return ret;
++	}
++	s->state = FPC_ACTIVE;
++	s->owner = owner;
++	s->id = f->tee_lease.id;
++	s->lease = true;
++	return 0;
++}
++
++static int fpc_backend_end(struct fpc1020_data *f, const void *owner)
++{
++	struct fpc_lifecycle *s = &f->lifecycle;
++
++	lockdep_assert_held(&f->lock);
++	if (!owner || s->owner != owner)
++		return -EPERM;
++	if (s->state != FPC_ACTIVE || !s->lease || !s->id)
++		return -ESHUTDOWN;
++	s->state = FPC_STOPPING;
++	if (fpc_tee_release(&f->tee_lease, s->id)) {
++		fpc_backend_retain(f);
++		return fpc_lifecycle_quarantine(s);
++	}
++	fpc_backend_release(f);
++	*s = (struct fpc_lifecycle){};
++	return 0;
++}
++#else
 +static enum fpc_backend_result fpc_backend_start(void *ctx, u32 *id)
 +{
 +	struct fpc1020_data *f = ctx;
@@ -1003,6 +1072,8 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +	lockdep_assert_held(&f->lock);
 +	return fpc_lifecycle_end(&f->lifecycle, &fpc_backend_ops, f, owner);
 +}
++
++#endif
 +
 +/* Fixed presence-only sequence from the tested cycle/session.inc. No raw
 + * command numbers, application IDs or addresses accepted from userspace.
@@ -1106,60 +1177,6 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +static DEVICE_ATTR(firmware_info, 0400, firmware_info_show, NULL);
 +
 +/* Report the actual availability of this build, not firmware capabilities. */
-+#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
-+#include <linux/tee_drv.h>
-+/* Caller holds the electrical lifecycle lock. Only attach to an already
-+ * available app. The supplicant owns loading and shutdown.
-+ */
-+static int fpc_tee_match(struct tee_ioctl_version_data *v, const void *data)
-+{
-+	return v->impl_id == TEE_IMPL_ID_QSEECOM &&
-+	       !(v->gen_caps & TEE_GEN_CAP_PRIVILEGED);
-+}
-+
-+static int __maybe_unused fpc_tee_session_check(struct fpc1020_data *f)
-+{
-+	static const char name[] = "fpcber";
-+	struct tee_ioctl_open_session_arg arg = { .num_params = 1 };
-+	struct tee_param param = { .attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT };
-+	struct tee_context *ctx;
-+	struct tee_shm *shm;
-+	void *va;
-+	int ret;
-+
-+	lockdep_assert_held(&f->lock);
-+	if (!qcom_scm_fpc_transport_allowed())
-+		return -ENODEV;
-+	if (f->suspended || atomic_read(&f->halt) ||
-+	    !fpc_lifecycle_hw_allowed(&f->lifecycle))
-+		return -EBUSY;
-+	ctx = tee_client_open_context(NULL, fpc_tee_match, NULL, NULL);
-+	if (IS_ERR(ctx))
-+		return PTR_ERR(ctx);
-+	shm = tee_shm_alloc_kernel_buf(ctx, sizeof(name));
-+	if (IS_ERR(shm)) {
-+		ret = PTR_ERR(shm);
-+		goto out;
-+	}
-+	va = tee_shm_get_va(shm, 0);
-+	if (IS_ERR(va)) {
-+		ret = PTR_ERR(va);
-+		goto free;
-+	}
-+	memcpy(va, name, sizeof(name));
-+	param.u.memref.shm = shm;
-+	param.u.memref.size = sizeof(name);
-+	ret = tee_client_open_session(ctx, &arg, &param);
-+	if (!ret)
-+		ret = arg.ret ? -EIO : tee_client_close_session(ctx, arg.session);
-+free:
-+	tee_shm_free(shm);
-+out:
-+	tee_client_close_context(ctx);
-+	return ret;
-+}
-+#endif
-+
 +static ssize_t transport_state_show(struct device *dev,
 +		struct device_attribute *attr, char *buf)
 +{
@@ -1260,11 +1277,22 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +	return fpc_session_matches(&fpc_local, r->ticket, &r->f->lifecycle, r);
 +}
 +
-+static bool fpc_run_cancelled(void *ctx)
++static bool fpc_run_stopped(void *ctx)
 +{
 +	struct fpc_run *r = ctx;
 +
-+	return atomic_read(&r->f->halt) || signal_pending(current);
++	if (atomic_read(&r->f->halt))
++		return true;
++#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++	if (r->f->lifecycle.state == FPC_ACTIVE)
++		return !fpc_tee_connected(&r->f->tee_lease);
++#endif
++	return false;
++}
++
++static bool fpc_run_cancelled(void *ctx)
++{
++	return signal_pending(current) || fpc_run_stopped(ctx);
 +}
 +
 +static int fpc_run_next(void *ctx)
@@ -1274,6 +1302,11 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +
 +	if (!fpc_run_owned(r))
 +		return -EPERM;
++	/* Only the final release acknowledgement may outlive a signal.
++	 * Never continue after halt, lost ownership or receiver loss.
++	 */
++	if (fpc_run_stopped(r) || (signal_pending(current) && r->f->next != 5))
++		return -ECANCELED;
 +	return fpc_backend_next(r->f, r, &reply);
 +}
 +
@@ -1361,7 +1394,7 @@ index 0000000000000000000000000000000000000000..65e0dbae1fbd7ba6f2f62107507e12bd
 +		ret = fpc_reserve(&fpc_local, &run.ticket);
 +		if (ret)
 +			goto registry_unlock;
-+		/* Reservation never replaces platform and absence checks. */
++		/* Local reservation does not prove external exclusivity. */
 +		ret = fpc_backend_begin(f, &run);
 +		if (!ret)
 +			ret = fpc_record_start(&fpc_local, run.ticket,
@@ -1534,7 +1567,7 @@ index 127365ab11fc24deec942deeb3c6840783a06df3..8779b03208a305436801962dec750bed
  
  	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537c8adbcbe 100644
+index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30db3ec203 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -36,6 +36,7 @@
@@ -1694,7 +1727,26 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
  	if (ret)
  		return ret;
  
-@@ -2127,6 +2120,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2109,24 +2102,13 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+ 	return 0;
+ }
+ 
+-/**
+- * qcom_scm_qseecom_app_get_id() - Query the app ID for a given QSEE app name.
+- * @app_name: The name of the app.
+- * @app_id:   The returned app ID.
+- *
+- * Query and return the application ID of the SEE app identified by the given
+- * name. This returned ID is the unique identifier of the app required for
+- * subsequent communication.
+- *
+- * Return: Zero on success, nonzero on failure, -ENOENT if the app has not been
+- * loaded or could not be found.
+- */
+-int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
++static int qsee_lookup(const char *app_name, u32 *app_id, bool *miss)
+ {
+ 	unsigned long name_buf_size = QSEECOM_MAX_APP_NAME_SIZE;
  	unsigned long app_name_len = strlen(app_name);
  	struct qcom_scm_desc desc = {};
  	struct qcom_scm_qseecom_resp res = {};
@@ -1702,7 +1754,7 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
  	int status;
  
  	if (app_name_len >= name_buf_size)
-@@ -2138,6 +2132,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2138,6 +2120,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	if (!name_buf)
  		return -ENOMEM;
  
@@ -1710,7 +1762,7 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
  	memcpy(name_buf, app_name, app_name_len);
  
  	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
-@@ -2147,7 +2142,10 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2147,13 +2130,22 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	desc.args[0] = qcom_tzmem_to_phys(name_buf);
  	desc.args[1] = app_name_len;
  
@@ -1722,7 +1774,63 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
  
  	if (status)
  		return status;
-@@ -2189,10 +2187,15 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 
+-	if (res.result == QSEECOM_RESULT_FAILURE)
+-		return -ENOENT;
++	if (res.result == QSEECOM_RESULT_FAILURE) {
++		if (!miss)
++			return -ENOENT;
++		if (res.resp_type || res.data)
++			return -EPROTO;
++		*miss = true;
++		return 0;
++	}
+ 
+ 	if (res.result != QSEECOM_RESULT_SUCCESS)
+ 		return -EINVAL;
+@@ -2161,9 +2153,41 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+ 	if (res.resp_type != QSEECOM_SCM_RES_APP_ID)
+ 		return -EINVAL;
+ 
++	if (miss && (!res.data || res.data > U32_MAX))
++		return -EPROTO;
+ 	*app_id = res.data;
+ 	return 0;
+ }
++/* Only an exact negative firmware response is a lookup miss.
++ * A transport errno is never an authorization to start an application.
++ */
++int qcom_scm_fpc_preflight(void)
++{
++	bool miss = false;
++	u32 visible = 0;
++	int ret = qsee_lookup("fpcber", &visible, &miss);
++
++	if (ret)
++		return ret;
++	return miss ? 0 : -EBUSY;
++}
++
++/**
++ * qcom_scm_qseecom_app_get_id() - Query the app ID for a given QSEE app name.
++ * @app_name: The name of the app.
++ * @app_id:   The returned app ID.
++ *
++ * Query and return the application ID of the SEE app identified by the given
++ * name. This returned ID is the unique identifier of the app required for
++ * subsequent communication.
++ *
++ * Return: Zero on success, nonzero on failure, -ENOENT if the app has not been
++ * loaded or could not be found.
++ */
++int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
++{
++	return qsee_lookup(app_name, app_id, NULL);
++}
+ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
+ 
+ /**
+@@ -2189,10 +2213,15 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	struct qcom_scm_desc desc = {};
  	phys_addr_t req_phys;
  	phys_addr_t rsp_phys;
@@ -1740,7 +1848,7 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
  
  	desc.owner = QSEECOM_TZ_OWNER_TZ_APPS;
  	desc.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER;
-@@ -2206,7 +2209,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2206,7 +2235,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	desc.args[3] = rsp_phys;
  	desc.args[4] = rsp_size;
  
@@ -1754,7 +1862,7 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
  
  	if (status)
  		return status;
-@@ -2276,6 +2284,413 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
+@@ -2276,6 +2310,427 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
  	{ }
  };
  
@@ -1770,6 +1878,9 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
 +#define QSEE_LISTENER_REPLY 3
 +
 +static u32 qsee_local_apps[QSEE_LOCAL_SLOTS];
++/* Mint under the SCM transaction lock. Never reuse a generation this boot. */
++static u32 qsee_slot_gen[QSEE_LOCAL_SLOTS];
++static u32 qsee_last_gen;
 +static struct qcom_scm_qseecom_listener *qsee_local_listeners[QSEE_LOCAL_SLOTS];
 +
 +static int qsee_local_slot(u32 id)
@@ -1892,22 +2003,28 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
 +	return 0;
 +}
 +
-+int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len, u32 *app_id)
++int qcom_scm_fpc_load_owned(void *img, size_t mdt_len, size_t img_len,
++			    u32 *app_id, u32 *generation)
 +{
 +	struct qcom_scm_qseecom_resp res = {};
 +	struct qcom_scm_desc desc = {};
 +	phys_addr_t phys;
 +	int ret, slot;
 +
-+	if (!app_id)
++	if (!app_id || !generation || generation == app_id)
 +		return -EINVAL;
 +	*app_id = 0;
++	*generation = 0;
 +	if (mdt_len > img_len || img_len > SZ_8M)
 +		return -EINVAL;
 +	mutex_lock(&qcom_scm_qseecom_call_lock);
 +	ret = qsee_local_gate();
 +	if (ret)
 +		goto out;
++	if (qsee_last_gen == U32_MAX) {
++		ret = -EOVERFLOW;
++		goto out;
++	}
 +	slot = qsee_local_slot(0);
 +	if (slot < 0) {
 +		ret = -ENOSPC;
@@ -1935,15 +2052,16 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
 +	}
 +	if (qcom_scm_qseecom_quarantined)
 +		qcom_tzmem_quarantine(img);
-+	if (!ret)
++	if (!ret) {
 +		*app_id = qsee_local_apps[slot] = res.data;
++		*generation = qsee_slot_gen[slot] = ++qsee_last_gen;
++	}
 +out:
 +	mutex_unlock(&qcom_scm_qseecom_call_lock);
 +	return ret;
 +}
-+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_load);
 +
-+int qcom_scm_qseecom_app_shutdown(u32 app_id)
++int qcom_scm_fpc_stop_owned(u32 app_id, u32 generation)
 +{
 +	struct qcom_scm_qseecom_resp res = {};
 +	struct qcom_scm_desc desc = {};
@@ -1960,23 +2078,27 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
 +		ret = -ENOENT;
 +		goto out;
 +	}
++	if (!generation || generation != qsee_slot_gen[slot]) {
++		ret = -ESTALE;
++		goto out;
++	}
 +	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
 +	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
 +	desc.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN;
 +	desc.arginfo = QCOM_SCM_ARGS(1);
 +	desc.args[0] = app_id;
 +	ret = qsee_local_transaction(&desc, &res, true);
-+	if (ret || res.data != app_id) {
++	if (ret || res.resp_type != QSEECOM_SCM_RES_APP_ID || res.data != app_id) {
 +		qcom_scm_qseecom_quarantined = true;
 +		ret = ret ?: -EPROTO;
 +	} else {
 +		qsee_local_apps[slot] = 0;
++		qsee_slot_gen[slot] = 0;
 +	}
 +out:
 +	mutex_unlock(&qcom_scm_qseecom_call_lock);
 +	return ret;
 +}
-+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_shutdown);
 +
 +int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listener)
 +{
@@ -2168,7 +2290,7 @@ index e246749363baba52a91067535ea9f31322258f17..5af28d2d91d618f8899ee960b449a537
  static void qcom_scm_qseecom_free(void *data)
  {
  	struct platform_device *qseecom_dev = data;
-@@ -2328,7 +2743,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+@@ -2328,7 +2783,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  		return ret;
  	}
  
@@ -2417,10 +2539,10 @@ index 629d6d5326b42bff091859876e9595aee8b331e0..ca8b9b6fb43c9815772b3d91c91c5b7a
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f49a5519a8
+index 0000000000000000000000000000000000000000..54629ee575e031aad9b832b5f96f94ca912ecde1
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,1799 @@
+@@ -0,0 +1,1733 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -2450,6 +2572,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +
 +#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 +
++#include <crypto/sha2.h>
 +#include <linux/capability.h>
 +#include "qcom_beryllium_fpc_backend.h"
 +#include <linux/cleanup.h>
@@ -2492,16 +2615,8 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +/* Physical alignment TZ requires of an application image. */
 +#define QSEECOM_TEE_IMAGE_ALIGN		SZ_4M
 +
-+/* Sanity bound on one invoke's staging buffer, request plus response plus
-+ * every patched buffer.
-+ */
-+#define QSEECOM_TEE_MAX_XFER		SZ_16M
-+
 +/* Sanity bound on an application image, so a bad size cannot exhaust memory. */
 +#define QSEECOM_TEE_MAX_IMAGE		SZ_16M
-+
-+/* Addresses that may be patched into one request. Downstream allows four. */
-+#define QSEECOM_TEE_MAX_PATCH		4
 +
 +/*
 + * How long to wait for a supplicant to answer before giving up on it. An
@@ -2518,6 +2633,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 + * @req:      Request waiting to be picked up or answered, if any.
 + * @taken:    @req has been handed to a supplicant and is awaiting its answer.
 + * @pending:  A request is posted. Readable without @mutex, for the wait.
++ * @epoch: Receiver generation. Zero is never valid.
 + * @req_gen:  Bumped for every request posted.
 + * @taken_gen: The generation the supplicant last took.
 + * @answered: A supplicant has answered @req.
@@ -2536,6 +2652,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	struct qseecom_tee_listener *req;
 +	bool taken;
 +	bool pending;
++	u32 epoch;
 +	u32 req_gen;
 +	u32 taken_gen;
 +	bool answered;
@@ -2569,6 +2686,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 + * struct qseecom_tee_listener - A listener service offered by a supplicant.
 + * @scm:  Registration held by the SCM layer.
 + * @node: Entry in the owning context's listener list.
++ * @registrant: Context that owns this listener.
 + * @shm:  The supplicant's buffer, which it mmaps. Requests are copied into it
 + *        and replies copied out of it. Referenced for as long as the listener
 + *        is registered.
@@ -2583,6 +2701,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	struct qcom_scm_qseecom_listener scm;
 +	struct list_head node;
 +	struct tee_shm *shm;
++	struct tee_context *registrant;
 +	void *buf;
 +	size_t len;
 +	struct qseecom_tee *qtee;
@@ -2720,6 +2839,81 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +/* One built-in Beryllium transport. Keep uncertain ownership across rebind.
 + * Never hold this lock over SCM, which may wait for a listener.
 + */
++/* The first transport wins until reboot. Unloading a module cannot prove
++ * that secure firmware released the application. Only the known external
++ * module is covered. This does not establish firmware ownership.
++ */
++enum fpc_route { ROUTE_FREE, ROUTE_MOBILE, ROUTE_TEE };
++
++static int fpc_route_claim(atomic_t *route, enum fpc_route want)
++{
++	int prev = atomic_cmpxchg(route, ROUTE_FREE, want);
++
++	return prev == ROUTE_FREE || prev == want ? 0 : -EBUSY;
++}
++
++/* Pinned reference supplicant ABI, not a statement of TA requirements. */
++static unsigned int fpc_listener_bit(u32 id, size_t len)
++{
++	switch (id) {
++	case 10: return len == 0x5000 ? 1 : 0;
++	case 28672: return len == 0x7e000 ? 2 : 0;
++	case 8192: return len == 0x6000 ? 4 : 0;
++	default: return 0;
++	}
++}
++
++static bool fpc_receiver_valid(u32 epoch, u32 expected, unsigned int mask)
++{
++	return epoch && epoch == expected && mask == 7;
++}
++
++static atomic_t fpc_transport = ATOMIC_INIT(ROUTE_FREE);
++static bool fpc_watcher_ready;
++
++static int fpc_module_event(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct module *mod = data;
++
++	if (event != MODULE_STATE_COMING || strcmp(mod->name, "qcom_qseecom_mobile"))
++		return NOTIFY_DONE;
++	return notifier_from_errno(fpc_route_claim(&fpc_transport, ROUTE_MOBILE));
++}
++
++static struct notifier_block fpc_module_watch = {
++	.notifier_call = fpc_module_event,
++};
++
++static int __init fpc_watch_init(void)
++{
++	int ret = register_module_notifier(&fpc_module_watch);
++
++	fpc_watcher_ready = !ret;
++	return ret;
++}
++core_initcall(fpc_watch_init);
++
++/* Protect recv_ctx lifetime with supp.mutex, then inspect its own list.
++ * No app/SCM operation is executed while holding either lock.
++ */
++static u32 fpc_receiver_epoch(struct qseecom_tee *qtee)
++{
++	struct qseecom_tee_supp *supp = &qtee->supp;
++	struct qseecom_tee_listener *l;
++	struct qseecom_tee_context *c;
++	unsigned int mask = 0;
++
++	guard(mutex)(&supp->mutex);
++	if (!supp->recv_ctx || !supp->users || supp->req_gen == U32_MAX)
++		return 0;
++	c = supp->recv_ctx->data;
++	scoped_guard(mutex, &c->mutex) {
++		list_for_each_entry(l, &c->listeners, node)
++			mask |= fpc_listener_bit(l->scm.id, l->len);
++	}
++	return fpc_receiver_valid(supp->epoch, supp->epoch, mask) ? supp->epoch : 0;
++}
++
 +enum fpc_app_phase {
 +	FPC_EMPTY, FPC_LOADING, FPC_ACTIVE, FPC_STOPPING, FPC_BLOCKED
 +};
@@ -2728,16 +2922,68 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +static struct {
 +	enum fpc_app_phase phase;
 +	struct qseecom_tee *device;
-+	u32 id, generation, users;
++	struct tee_context *borrower;
++	u32 id, generation, users, epoch;
 +} fpc_owner;
++
++/* Development image fingerprint only. QSEE must authenticate the image. */
++static int fpc_image_check(const u8 *image, size_t mdt, size_t len)
++{
++	static const u8 expected[SHA256_DIGEST_SIZE] = {
++		0xc2, 0x7c, 0x9a, 0x2e, 0x67, 0x39, 0x16, 0xf9,
++		0xa4, 0xa6, 0x18, 0xec, 0x47, 0xb8, 0x6d, 0xa5,
++		0x19, 0xf1, 0xeb, 0x7d, 0xa5, 0x92, 0x94, 0xbe,
++		0x7e, 0x57, 0x21, 0x71, 0x68, 0xd4, 0x60, 0x2f,
++	};
++	u8 digest[SHA256_DIGEST_SIZE];
++
++	if (!image || mdt != 7004 || len != 659841)
++		return -EINVAL;
++	sha256(image, len, digest);
++	return memcmp(digest, expected, sizeof(expected)) ? -EBADMSG : 0;
++}
++
++/* Do not forward storage requests or unknown services to userspace. */
++static bool fpc_time_only(u32 service, size_t size)
++{
++	return service == 11 && size == 0x5000;
++}
++
++/* Restrict registration before allocating secure memory. Registration
++ * alone never grants permission to forward storage callbacks.
++ */
++static bool fpc_listener_allowed(u32 id, size_t bytes)
++{
++	return fpc_listener_bit(id, bytes) || fpc_time_only(id, bytes);
++}
 +
 +static int fpc_app_load(struct qseecom_tee *qtee, void *image, size_t mdt,
 +			size_t size, u32 *id, u32 *gen)
 +{
++	long ready;
++	u32 epoch;
 +	int ret;
 +
++	*id = 0;
++	*gen = 0;
++	if (!qcom_scm_fpc_transport_allowed() || !fpc_watcher_ready ||
++	    atomic_read(&fpc_transport) != ROUTE_TEE)
++		return -EOPNOTSUPP;
++	ret = fpc_image_check(image, mdt, size);
++	if (ret)
++		return ret;
++
++	/* The reference starts its receive thread concurrently with loading. */
++	ready = wait_event_interruptible_timeout(qtee->supp.wq,
++			READ_ONCE(qtee->supp.recv_ctx), msecs_to_jiffies(2000));
++	if (ready <= 0)
++		return ready ? (int)ready : -ETIMEDOUT;
++	epoch = fpc_receiver_epoch(qtee);
++	if (!epoch)
++		return -ENOTCONN;
++
 +	mutex_lock(&fpc_owner_lock);
-+	if (fpc_owner.phase != FPC_EMPTY) {
++	if (fpc_owner.phase != FPC_EMPTY || fpc_owner.borrower) {
 +		ret = fpc_owner.phase == FPC_BLOCKED ? -EIO : -EBUSY;
 +		goto out;
 +	}
@@ -2748,16 +2994,40 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	fpc_owner.phase = FPC_LOADING;
 +	mutex_unlock(&fpc_owner_lock);
 +
-+	ret = qcom_scm_qseecom_app_load(image, mdt, size, id);
++	/* A visible app vetoes loading. Only the fresh START response
++	 * creates a local handle. Never reacquire by name or retry on miss.
++	 */
++	ret = qcom_scm_fpc_preflight();
++	if (!ret && epoch != fpc_receiver_epoch(qtee))
++		ret = -ENOTCONN;
++	if (ret) {
++		mutex_lock(&fpc_owner_lock);
++		fpc_owner.phase = FPC_BLOCKED;
++		goto out;
++	}
++	ret = qcom_scm_fpc_load_owned(image, mdt, size, id, gen);
 +	mutex_lock(&fpc_owner_lock);
-+	if (ret || !*id) {
++	if (ret || !*id || !*gen) {
 +		fpc_owner.phase = FPC_BLOCKED;
 +		ret = ret ?: -EPROTO;
 +		goto out;
 +	}
++	fpc_owner.epoch = epoch;
 +	fpc_owner.device = qtee;
 +	fpc_owner.id = *id;
-+	*gen = ++fpc_owner.generation;
++	fpc_owner.generation = *gen;
++	/* START succeeded. Preserve its identity if the receiver changed,
++	 * but never publish a session or retry an uncertain acquisition.
++	 */
++	if (epoch != fpc_receiver_epoch(qtee)) {
++		fpc_owner.device = NULL;
++		fpc_owner.users = 0;
++		fpc_owner.phase = FPC_BLOCKED;
++		*id = 0;
++		*gen = 0;
++		ret = -ENOTCONN;
++		goto out;
++	}
 +	fpc_owner.users = 1;
 +	fpc_owner.phase = FPC_ACTIVE;
 +out:
@@ -2774,8 +3044,12 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +
 +	if (fpc_owner.phase != FPC_ACTIVE || fpc_owner.device != qtee)
 +		return -ENOENT;
++	if (!fpc_owner.epoch || fpc_owner.epoch != fpc_receiver_epoch(qtee))
++		return -ENOTCONN;
 +	if (invoke && (*id != fpc_owner.id || *gen != fpc_owner.generation))
 +		return -ESTALE;
++	if (fpc_owner.borrower)
++		return -EBUSY;
 +	if (fpc_owner.users == U32_MAX)
 +		return -EOVERFLOW;
 +	fpc_owner.users++;
@@ -2799,7 +3073,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	fpc_owner.phase = FPC_STOPPING;
 +	mutex_unlock(&fpc_owner_lock);
 +
-+	ret = qcom_scm_qseecom_app_shutdown(id);
++	ret = qcom_scm_fpc_stop_owned(id, gen);
 +	mutex_lock(&fpc_owner_lock);
 +	fpc_owner.device = NULL;
 +	if (ret) {
@@ -2811,6 +3085,84 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	}
 +out:
 +	mutex_unlock(&fpc_owner_lock);
++	return ret;
++}
++
++/* Private built-in consumer. The context pins the TEE device and the
++ * generation reference keeps the local app alive through the IRQ waits.
++ * This cannot establish exclusivity against an external transport.
++ */
++static int fpc_tee_match(struct tee_ioctl_version_data *v, const void *data)
++{
++	return v->impl_id == TEE_IMPL_ID_QSEECOM &&
++	       !(v->gen_caps & TEE_GEN_CAP_PRIVILEGED);
++}
++
++int fpc_tee_acquire(struct fpc_tee_lease *lease)
++{
++	struct tee_context *ctx;
++	int ret = 0;
++
++	if (lease->ctx || lease->id || lease->gen)
++		return -EBUSY;
++	if (!qcom_scm_fpc_transport_allowed())
++		return -EOPNOTSUPP;
++	ctx = tee_client_open_context(NULL, fpc_tee_match, NULL, NULL);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	mutex_lock(&fpc_owner_lock);
++	if (fpc_owner.phase != FPC_ACTIVE || !fpc_owner.device ||
++	    fpc_owner.device->teedev != ctx->teedev)
++		ret = -ENODEV;
++	else if (!fpc_owner.epoch ||
++		 fpc_owner.epoch != fpc_receiver_epoch(fpc_owner.device))
++		ret = -ENOTCONN;
++	else if (fpc_owner.borrower || fpc_owner.users != 1)
++		ret = -EBUSY;
++	else {
++		fpc_owner.users++;
++		fpc_owner.borrower = ctx;
++		lease->ctx = ctx;
++		lease->id = fpc_owner.id;
++		lease->gen = fpc_owner.generation;
++	}
++	mutex_unlock(&fpc_owner_lock);
++	if (ret)
++		tee_client_close_context(ctx);
++	return ret;
++}
++
++bool fpc_tee_connected(const struct fpc_tee_lease *lease)
++{
++	guard(mutex)(&fpc_owner_lock);
++	return lease->ctx && fpc_owner.borrower == lease->ctx &&
++	       fpc_owner.phase == FPC_ACTIVE && fpc_owner.id == lease->id &&
++	       fpc_owner.generation == lease->gen && fpc_owner.epoch &&
++	       fpc_owner.epoch == fpc_receiver_epoch(fpc_owner.device);
++}
++
++int fpc_tee_release(struct fpc_tee_lease *lease, u32 id)
++{
++	struct qseecom_tee *dev;
++	int ret;
++
++	mutex_lock(&fpc_owner_lock);
++	if (fpc_owner.phase != FPC_ACTIVE || fpc_owner.borrower != lease->ctx ||
++	    !lease->ctx || lease->id != id || id != fpc_owner.id ||
++	    lease->gen != fpc_owner.generation) {
++		mutex_unlock(&fpc_owner_lock);
++		return -ESTALE;
++	}
++	dev = fpc_owner.device;
++	mutex_unlock(&fpc_owner_lock);
++
++	ret = qseecom_tee_app_put(dev, id, lease->gen);
++	mutex_lock(&fpc_owner_lock);
++	fpc_owner.borrower = NULL;
++	mutex_unlock(&fpc_owner_lock);
++	tee_client_close_context(lease->ctx);
++	*lease = (struct fpc_tee_lease){};
 +	return ret;
 +}
 +
@@ -3018,306 +3370,12 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	return ret;
 +}
 +
-+/*
-+ * Commands.
-+ *
-+ * There is no function ID and there are no typed arguments: the application
-+ * reads a request buffer and writes a response buffer, and everything else is
-+ * its own protocol. So @func is unused and must be zero, and exactly two
-+ * memrefs are expected.
-+ *
-+ * Both buffers have to be TZ memory, which means they must come from this
-+ * driver's pool. A registered buffer -- ordinary user pages -- is not
-+ * reachable by TZ on this interface and is refused rather than silently
-+ * producing a fault in the secure world.
-+ */
-+
-+static int qseecom_tee_memref(struct tee_param *param, u32 want, void **va,
-+			      size_t *size)
-+{
-+	u32 attr = param->attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK;
-+	struct tee_shm *shm = param->u.memref.shm;
-+
-+	if (attr != want && attr != TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT)
-+		return -EINVAL;
-+
-+	if (!shm)
-+		return -EINVAL;
-+
-+	if (!(shm->flags & TEE_SHM_POOL))
-+		return -EINVAL;
-+
-+	if (param->u.memref.size > tee_shm_get_size(shm) ||
-+	    param->u.memref.shm_offs > tee_shm_get_size(shm) -
-+				       param->u.memref.size)
-+		return -EINVAL;
-+
-+	*va = tee_shm_get_va(shm, param->u.memref.shm_offs);
-+	if (IS_ERR(*va))
-+		return PTR_ERR(*va);
-+
-+	*size = param->u.memref.size;
-+
-+	return 0;
-+}
-+
-+/*
-+ * Patch the physical address of a buffer into the request.
-+ *
-+ * Some applications are not handed everything in the request buffer. They are
-+ * given the *physical address* of a second buffer, written into the request at
-+ * an offset their own protocol defines, and they read it from there. The
-+ * fingerprint application this driver was written against does exactly that,
-+ * and dereferences the address in the secure world without checking it -- a
-+ * request built with zero in that field resets the machine.
-+ *
-+ * User space cannot fill the field in, since it has no business knowing a
-+ * physical address, so the kernel does it. This is the same arrangement as
-+ * the "modified command" in Android's qseecom driver, where ifd_data pairs a
-+ * buffer with an
-+ * offset into the request and qseecom patches the resolved address in before
-+ * the call.
-+ *
-+ * Each patch is a pair of parameters: a value giving the offset to write at
-+ * and the width to write (4 or 8 bytes), followed by the buffer itself.
-+ *
-+ * This only checks the pair. The address itself is written further down, once
-+ * the buffer has been copied into TZ memory -- what belongs in the request is
-+ * the address of *that* copy, since the caller's buffer is ordinary memory
-+ * the secure world never sees.
-+ */
-+static int qseecom_tee_check_patch(struct tee_param *voff,
-+				   struct tee_param *pbuf, size_t req_size)
-+{
-+	struct tee_shm *shm;
-+	size_t off, width;
-+
-+	if ((voff->attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK) !=
-+	    TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT)
-+		return -EINVAL;
-+
-+	if ((pbuf->attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK) !=
-+	    TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT)
-+		return -EINVAL;
-+
-+	off = voff->u.value.a;
-+	width = voff->u.value.b;
-+
-+	if (width != 4 && width != 8)
-+		return -EINVAL;
-+
-+	/*
-+	 * Both halves matter. Without the first, a request shorter than the
-+	 * width makes the subtraction wrap and every offset passes, which puts
-+	 * an attacker-chosen offset into a put_unaligned() further down.
-+	 */
-+	if (req_size < width || off > req_size - width)
-+		return -EINVAL;
-+
-+	shm = pbuf->u.memref.shm;
-+	if (!shm || !(shm->flags & TEE_SHM_POOL))
-+		return -EINVAL;
-+
-+	if (pbuf->u.memref.size > tee_shm_get_size(shm) ||
-+	    pbuf->u.memref.shm_offs > tee_shm_get_size(shm) -
-+				      pbuf->u.memref.size)
-+		return -EINVAL;
-+
-+	return 0;
-+}
-+
++/* Only the kernel fixed presence flow may issue commands. */
 +static int qseecom_tee_invoke_func(struct tee_context *ctx,
 +				   struct tee_ioctl_invoke_arg *arg,
 +				   struct tee_param *param)
 +{
-+	struct qseecom_tee_context *ctxdata = ctx->data;
-+	struct qseecom_tee_session *sess;
-+	size_t req_size, rsp_size;
-+	u32 app_gen;
-+	bool found;
-+	void *req, *rsp;
-+	unsigned int i;
-+	u32 app_id;
-+	int ret;
-+
-+	if (arg->func)
-+		return -EINVAL;
-+
-+	/*
-+	 * Two parameters for the request and the response, then a pair per
-+	 * address to patch into the request.
-+	 */
-+	if (arg->num_params < 2 || (arg->num_params & 1) ||
-+	    arg->num_params > 2 + 2 * QSEECOM_TEE_MAX_PATCH)
-+		return -EINVAL;
-+
-+	mutex_lock(&ctxdata->mutex);
-+	sess = qseecom_tee_session_find(ctxdata, arg->session);
-+	app_id = sess ? sess->app_id : 0;
-+	app_gen = sess ? sess->app_gen : 0;
-+	found = sess;
-+	mutex_unlock(&ctxdata->mutex);
-+
-+	if (!found)
-+		return -EINVAL;
-+
-+	ret = qseecom_tee_memref(&param[0], TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT,
-+				 &req, &req_size);
-+	if (ret)
-+		return ret;
-+
-+	ret = qseecom_tee_memref(&param[1], TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT,
-+				 &rsp, &rsp_size);
-+	if (ret)
-+		return ret;
-+
-+	for (i = 2; i < arg->num_params; i += 2) {
-+		ret = qseecom_tee_check_patch(&param[i], &param[i + 1],
-+					      req_size);
-+		if (ret)
-+			return ret;
-+	}
-+
-+	{
-+		struct qcom_tzmem_pool_config bc = {
-+			.policy = QCOM_TZMEM_POLICY_STATIC,
-+		};
-+		struct qcom_tzmem_pool *bp;
-+		size_t need, off;
-+		void *b;
-+		unsigned int k;
-+
-+		/*
-+		 * Copy everything TZ will look at into memory only the kernel
-+		 * has ever touched: the request, the response area, and every
-+		 * buffer whose address is patched into the request. Buffers
-+		 * that user space has mapped are written through a cacheable
-+		 * alias, and TZ does not see those writes.
-+		 */
-+		need = req_size + rsp_size;
-+		for (k = 2; k < arg->num_params; k += 2)
-+			need += param[k + 1].u.memref.size;
-+
-+		/*
-+		 * Every size here is bounded by the shared memory it refers to,
-+		 * so this should not be reachable -- but the total is what the
-+		 * staging buffer is sized from, and a wrapped total would size
-+		 * it far too small for the copies that follow.
-+		 */
-+		if (need < req_size || need > QSEECOM_TEE_MAX_XFER)
-+			return -EINVAL;
-+
-+		bc.initial_size = PAGE_ALIGN(need) + PAGE_SIZE;
-+		bc.max_size = bc.initial_size;
-+
-+		bp = qcom_tzmem_pool_new(&bc);
-+		if (IS_ERR(bp))
-+			return PTR_ERR(bp);
-+
-+		b = qcom_tzmem_alloc(bp, bc.initial_size, GFP_KERNEL);
-+		if (!b) {
-+			qcom_tzmem_pool_free(bp);
-+			return -ENOMEM;
-+		}
-+
-+		memset(b, 0, bc.initial_size);
-+		memcpy(b, req, req_size);
-+
-+		/* Copy each patched buffer in and repoint the request at it. */
-+		off = PAGE_ALIGN(req_size + rsp_size);
-+		for (k = 2; k < arg->num_params; k += 2) {
-+			struct tee_shm *pshm = param[k + 1].u.memref.shm;
-+			size_t plen = param[k + 1].u.memref.size;
-+			size_t poff = param[k].u.value.a;
-+			size_t pw = param[k].u.value.b;
-+			phys_addr_t pp;
-+			void *pv;
-+
-+			pv = tee_shm_get_va(pshm, param[k + 1].u.memref.shm_offs);
-+			if (IS_ERR(pv)) {
-+				/*
-+				 * Cannot happen -- check_patch() validated
-+				 * these memrefs -- but skipping the copy would
-+				 * desynchronise the staging layout from the
-+				 * copy-back loop *and* leave whatever user
-+				 * space put at that offset in a field the
-+				 * application dereferences in the secure
-+				 * world. Refuse the invoke instead.
-+				 */
-+				ret = PTR_ERR(pv);
-+				goto out_free;
-+			}
-+
-+			memcpy(b + off, pv, plen);
-+			pp = qcom_tzmem_to_phys(b + off);
-+			if (!pp) {
-+				ret = -EINVAL;
-+				goto out_free;
-+			}
-+
-+			/*
-+			 * Four bytes is the usual width and all this platform
-+			 * needs, the buffers being below 4 GiB, but the field
-+			 * is eight bytes wide in some protocols. Refuse to
-+			 * truncate rather than hand over half an address.
-+			 */
-+			if (pw == 4) {
-+				if (upper_32_bits(pp)) {
-+					ret = -EOVERFLOW;
-+					goto out_free;
-+				}
-+				put_unaligned_le32(lower_32_bits(pp), b + poff);
-+			} else {
-+				put_unaligned_le64(pp, b + poff);
-+			}
-+
-+			off += plen;
-+		}
-+
-+		ret = fpc_app_get(ctxdata->qtee, &app_id, &app_gen, true);
-+		if (ret)
-+			goto out_free;
-+		ret = qcom_scm_qseecom_app_send(app_id, b, req_size,
-+						b + req_size, rsp_size);
-+		{
-+			int stop = qseecom_tee_app_put(ctxdata->qtee, app_id, app_gen);
-+
-+			if (!ret)
-+				ret = stop;
-+		}
-+		if (!ret) {
-+			memcpy(rsp, b + req_size, rsp_size);
-+
-+			off = PAGE_ALIGN(req_size + rsp_size);
-+			for (k = 2; k < arg->num_params; k += 2) {
-+				struct tee_shm *pshm = param[k + 1].u.memref.shm;
-+				size_t plen = param[k + 1].u.memref.size;
-+				void *pv;
-+
-+				pv = tee_shm_get_va(pshm,
-+						    param[k + 1].u.memref.shm_offs);
-+				if (!IS_ERR(pv))
-+					memcpy(pv, b + off, plen);
-+				off += plen;
-+			}
-+		}
-+
-+out_free:
-+		qcom_tzmem_free(b);
-+		qcom_tzmem_pool_free(bp);
-+
-+		if (ret)
-+			return ret;
-+	}
-+
-+	/*
-+	 * Not GlobalPlatform return codes: an application's own status lives
-+	 * inside the response buffer, in whatever form its protocol uses.
-+	 */
-+	arg->ret = 0;
-+	arg->ret_origin = 0;
-+
-+	return 0;
++	return -EOPNOTSUPP;
 +}
 +
 +/*
@@ -3350,14 +3408,18 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	long left;
 +	u32 status;
 +
++	if (!fpc_time_only(scm->id, listener->len))
++		return QSEECOM_LISTENER_FAILURE;
++
 +	sva = tee_shm_get_va(listener->shm, 0);
 +	if (IS_ERR(sva))
 +		return QSEECOM_LISTENER_FAILURE;
 +
 +	scoped_guard(mutex, &supp->mutex) {
-+		if (!supp->users) {
++		if (!supp->users || supp->recv_ctx != listener->registrant ||
++		    supp->req_gen == U32_MAX) {
 +			dev_warn_once(qtee->dev,
-+				      "listener %u: no supplicant attached\n",
++				      "listener %u: no supplicant or request IDs exhausted\n",
 +				      scm->id);
 +			return QSEECOM_LISTENER_FAILURE;
 +		}
@@ -3369,7 +3431,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +		supp->taken = false;
 +		supp->req_gen++;
 +		WRITE_ONCE(supp->pending, true);
-+		supp->answered = false;
++		WRITE_ONCE(supp->answered, false);
 +		supp->status = QSEECOM_LISTENER_FAILURE;
 +	}
 +
@@ -3387,6 +3449,8 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +
 +	scoped_guard(mutex, &supp->mutex) {
 +		status = left ? supp->status : QSEECOM_LISTENER_FAILURE;
++		if (!left)
++			WRITE_ONCE(supp->recv_ctx, NULL);
 +
 +		/*
 +		 * Hand the answer to TZ only if the supplicant reported
@@ -3400,9 +3464,11 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +		supp->req = NULL;
 +		supp->taken = false;
 +		WRITE_ONCE(supp->pending, false);
-+		supp->answered = false;
++		WRITE_ONCE(supp->answered, false);
 +	}
 +
++	if (!left)
++		wake_up_all(&supp->wq);
 +	if (!left)
 +		dev_warn(qtee->dev, "listener %u: supplicant timed out\n",
 +			 scm->id);
@@ -3452,17 +3518,6 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	unsigned int i;
 +	u32 gen = 0;
 +
-+	if (*num_params < 2)
-+		return -EINVAL;
-+
-+	/* See qseecom_tee_supp_open(): whoever receives first, receives. */
-+	scoped_guard(mutex, &supp->mutex) {
-+		if (!supp->recv_ctx)
-+			supp->recv_ctx = ctx;
-+		else if (supp->recv_ctx != ctx)
-+			return -EBUSY;
-+	}
-+
 +	/*
 +	 * The core resolved any memref the caller passed and took a reference
 +	 * for it, and deliberately does not drop them on this path -- see the
@@ -3488,6 +3543,23 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +		    TEE_IOCTL_PARAM_ATTR_TYPE_NONE)
 +			return -EINVAL;
 +
++	if (*num_params < 2)
++		return -EINVAL;
++
++	scoped_guard(mutex, &supp->mutex) {
++		if (!supp->recv_ctx) {
++			if (supp->req)
++				return -EBUSY;
++			if (supp->epoch == U32_MAX)
++				return -EOVERFLOW;
++			supp->epoch++;
++			WRITE_ONCE(supp->recv_ctx, ctx);
++			wake_up_all(&supp->wq);
++		} else if (supp->recv_ctx != ctx) {
++			return -EBUSY;
++		}
++	}
++
 +	/*
 +	 * Take the request under the lock, and wait outside it.
 +	 *
@@ -3500,8 +3572,12 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	 */
 +	while (true) {
 +		scoped_guard(mutex, &supp->mutex) {
++			if (supp->recv_ctx != ctx)
++				return -ENOTCONN;
 +			listener = supp->req;
-+			if (listener && !supp->taken) {
++			if (listener && listener->registrant != ctx)
++				return -EPERM;
++			if (listener && !supp->taken && !supp->answered) {
 +				supp->taken = true;
 +				supp->taken_gen = supp->req_gen;
 +				/*
@@ -3509,50 +3585,36 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +				 * Leaving this set spins any other receiver.
 +				 */
 +				WRITE_ONCE(supp->pending, false);
++				*func = listener->scm.id;
 +				gen = supp->req_gen;
 +				goto got_request;
 +			}
 +		}
 +
 +		if (wait_event_interruptible(supp->wq,
-+					     READ_ONCE(supp->pending)))
++					     READ_ONCE(supp->pending) ||
++					     READ_ONCE(supp->recv_ctx) != ctx)) {
++			scoped_guard(mutex, &supp->mutex) {
++				if (supp->recv_ctx == ctx)
++					WRITE_ONCE(supp->recv_ctx, NULL);
++			}
 +			return -ERESTARTSYS;
++		}
++		if (READ_ONCE(supp->recv_ctx) != ctx)
++			return -ENOTCONN;
 +	}
 +
 +got_request:
-+
-+	/*
-+	 * The request is already in the listener's buffer, which the
-+	 * supplicant registered and therefore already has mapped. It is handed
-+	 * back as a memref so the supplicant can tell which of its buffers to
-+	 * look at.
++	/* Timeout can release the listener after the lock drops. The pinned
++	 * supplicant maps its own buffers by func and echoes only the token.
++	 * Preserve its two slots without returning a borrowed shm pointer.
 +	 */
-+	*func = listener->scm.id;
 +	*num_params = 2;
-+
-+	/*
-+	 * Which request this is. The supplicant echoes it back in SUPPL_SEND
-+	 * so a late answer can be told from an answer to the request now
-+	 * outstanding. A generation the kernel never shows anyone cannot do
-+	 * that, because the answer would carry nothing to compare against.
-+	 *
-+	 * VALUE_INPUT, not VALUE_OUTPUT: direction is from the supplicant's
-+	 * point of view, and this is the kernel handing it something. It is
-+	 * also the only thing that works -- params_to_supp() copies a, b and c
-+	 * for the INPUT and INOUT cases and zeroes everything else, so an
-+	 * OUTPUT parameter arrives as zero. OP-TEE marks its equivalent the
-+	 * same way.
-+	 */
 +	param[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT;
 +	param[0].u.value.a = gen;
 +	param[0].u.value.b = 0;
 +	param[0].u.value.c = 0;
-+
-+	param[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
-+	param[1].u.memref.shm = listener->shm;
-+	param[1].u.memref.shm_offs = 0;
-+	param[1].u.memref.size = listener->scm.sb_len;
-+
++	param[1] = (struct tee_param){};
 +	return 0;
 +}
 +
@@ -3582,7 +3644,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +		if (supp->recv_ctx != ctx)
 +			return -EPERM;
 +
-+		if (!supp->req || !supp->taken)
++		if (!supp->req || !supp->taken || supp->answered)
 +			return -EINVAL;
 +
 +		/*
@@ -3611,7 +3673,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +		 */
 +		supp->status = ret ? QSEECOM_LISTENER_FAILURE :
 +				     QSEECOM_LISTENER_SUCCESS;
-+		supp->answered = true;
++		WRITE_ONCE(supp->answered, true);
 +	}
 +
 +	wake_up(&supp->wq);
@@ -3703,14 +3765,15 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +		bool was_receiver = qtee->supp.recv_ctx == ctx;
 +
 +		if (was_receiver)
-+			qtee->supp.recv_ctx = NULL;
++			WRITE_ONCE(qtee->supp.recv_ctx, NULL);
 +
 +		if (qtee->supp.users)
 +			qtee->supp.users--;
 +
 +		if ((was_receiver || !qtee->supp.users) && qtee->supp.req) {
 +			qtee->supp.status = QSEECOM_LISTENER_FAILURE;
-+			qtee->supp.answered = true;
++			WRITE_ONCE(qtee->supp.pending, false);
++			WRITE_ONCE(qtee->supp.answered, true);
 +		}
 +	}
 +
@@ -3745,10 +3808,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 + * chooses which signed image, and TZ has no notion of which one the kernel
 + * meant to run.
 + *
-+ * An application ships either split, as <name>.mdt and its .bNN segments, or
-+ * as a single signed ELF, <name>.mbn. The split form is tried first. A single
-+ * image is handed to TZ as it is stored, with an mdt length of zero, and TZ
-+ * reads the metadata from it itself.
++ * Only the pinned split fpcber image is accepted in this build.
 + *
 + * qcom_mdt_load() cannot be used as-is, despite handling the same file format.
 + * It solves the remoteproc problem: scatter each segment to its p_paddr inside
@@ -3790,7 +3850,6 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	phys_addr_t stage_phys, img_phys;
 +	const struct firmware *fw;
 +	void *stage, *aligned;
-+	bool split;
 +	ssize_t len;
 +	struct qcom_tzmem_pool *pool;
 +	u32 app_id;
@@ -3804,32 +3863,15 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +		return ret;
 +
 +	snprintf(fw_name, sizeof(fw_name), "%s.mdt", app_name);
-+	ret = firmware_request_nowarn(&fw, fw_name, qtee->dev);
-+	split = !ret;
-+	if (ret == -ENOENT) {
-+		snprintf(fw_name, sizeof(fw_name), "%s.mbn", app_name);
-+		ret = request_firmware(&fw, fw_name, qtee->dev);
-+	}
++	ret = request_firmware_direct(&fw, fw_name, qtee->dev);
 +	if (ret)
 +		return ret;
-+
-+	if (split) {
-+		len = qcom_mdt_get_image_size(fw);
-+		if (len < 0) {
-+			ret = len;
-+			goto out_release;
-+		}
-+		mdt_len = fw->size;
-+	} else {
-+		len = fw->size;
-+		mdt_len = 0;
-+	}
-+
-+	if (len > QSEECOM_TEE_MAX_IMAGE) {
-+		ret = -EFBIG;
++	len = qcom_mdt_get_image_size(fw);
++	if (len < 0 || len > QSEECOM_TEE_MAX_IMAGE) {
++		ret = len < 0 ? (int)len : -EFBIG;
 +		goto out_release;
 +	}
-+
++	mdt_len = fw->size;
 +	img_len = len;
 +
 +	/*
@@ -3868,16 +3910,9 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	img_phys = ALIGN(stage_phys, QSEECOM_TEE_IMAGE_ALIGN);
 +	aligned = stage + (img_phys - stage_phys);
 +
-+	if (split) {
-+		len = qcom_mdt_read_image(qtee->dev, fw, fw_name, aligned,
-+					  img_len);
-+	} else {
-+		memcpy(aligned, fw->data, img_len);
-+		len = img_len;
-+	}
-+
-+	if (len < 0)
-+		ret = len;
++	len = qcom_mdt_read_image(qtee->dev, fw, fw_name, aligned, img_len);
++	if (len < 0 || (size_t)len != img_len)
++		ret = len < 0 ? (int)len : -EIO;
 +	else
 +		ret = fpc_app_load(qtee, aligned, mdt_len, img_len, &app_id, &app_gen);
 +
@@ -3990,6 +4025,9 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	    param[1].u.memref.size > tee_shm_get_size(shm))
 +		return -EINVAL;
 +
++	if (!fpc_listener_allowed(id, param[1].u.memref.size))
++		return -EOPNOTSUPP;
++
 +	va = tee_shm_get_va(shm, 0);
 +	if (IS_ERR(va))
 +		return PTR_ERR(va);
@@ -4004,6 +4042,7 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +		return ret;
 +	}
 +	listener->qtee = qtee;
++	listener->registrant = ctx;
 +	listener->scm.id = id;
 +	listener->scm.sb = listener->buf;
 +	listener->scm.sb_len = listener->len;
@@ -4036,6 +4075,21 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	return 0;
 +}
 +
++static void fpc_detach_receiver(struct qseecom_tee_supp *supp,
++				struct tee_context *ctx)
++{
++	lockdep_assert_held(&supp->mutex);
++	if (supp->recv_ctx != ctx)
++		return;
++	WRITE_ONCE(supp->recv_ctx, NULL);
++	/* No receiver can take this request now. Leave cleanup to service(). */
++	if (supp->req && !supp->answered) {
++		supp->status = QSEECOM_LISTENER_FAILURE;
++		WRITE_ONCE(supp->pending, false);
++		WRITE_ONCE(supp->answered, true);
++	}
++}
++
 +static int qseecom_tee_supp_close_session(struct tee_context *ctx, u32 session)
 +{
 +	struct qseecom_tee_context *ctxdata = ctx->data;
@@ -4063,12 +4117,11 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +	if (!listener)
 +		return qseecom_tee_app_put(ctxdata->qtee, app_id, app_gen);
 +
-+	/*
-+	 * Withdrawing a listener that has a request outstanding will block
-+	 * here until that request times out, because the thread waiting for an
-+	 * answer holds the lock this needs. A supplicant that answers before
-+	 * closing never sees it.
-+	 */
++	/* Wake the SCM caller before unregister waits for the call lock. */
++	scoped_guard(mutex, &ctxdata->qtee->supp.mutex) {
++		fpc_detach_receiver(&ctxdata->qtee->supp, ctx);
++	}
++	wake_up_all(&ctxdata->qtee->supp.wq);
 +	return qseecom_tee_listener_release(ctxdata->qtee, listener);
 +}
 +
@@ -4136,6 +4189,9 @@ index 0000000000000000000000000000000000000000..31764e2d15765e2c8015322aac72a2f4
 +
 +	if (!qcom_scm_fpc_transport_allowed())
 +		return -ENODEV;
++
++	if (!fpc_watcher_ready || fpc_route_claim(&fpc_transport, ROUTE_TEE))
++		return -EBUSY;
 +
 +	qtee = devm_kzalloc(dev, sizeof(*qtee), GFP_KERNEL);
 +	if (!qtee)
@@ -4328,7 +4384,7 @@ index 0d55e9e0af3f0047e979b968643a41347befdbdb..7f47b5bc4176edf86ea294b3a25c7004
   * qcom_mdt_load_no_init() - load the firmware which header is loaded as fw
   * @dev:	device handle to associate resources with
 diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
-index 48e627079e978db7a83528ab5e1aae1b5e21976a..a68bb6816122ba068079855f51437be9ec87df21 100644
+index 48e627079e978db7a83528ab5e1aae1b5e21976a..deba79b3231ab501dbe1814ecfc6afc4f8aadd2e 100644
 --- a/include/linux/firmware/qcom/qcom_scm.h
 +++ b/include/linux/firmware/qcom/qcom_scm.h
 @@ -6,6 +6,7 @@
@@ -4339,7 +4395,7 @@ index 48e627079e978db7a83528ab5e1aae1b5e21976a..a68bb6816122ba068079855f51437be9
  #include <linux/types.h>
  #include <linux/cpumask.h>
  
-@@ -136,9 +137,63 @@ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
+@@ -136,9 +137,60 @@ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
  			       u64 ns_vmids, u64 *handle);
  int qcom_scm_shm_bridge_delete(u64 handle);
  
@@ -4395,33 +4451,12 @@ index 48e627079e978db7a83528ab5e1aae1b5e21976a..a68bb6816122ba068079855f51437be9
  #ifdef CONFIG_QCOM_QSEECOM
  
  int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
-+int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len,
-+			      u32 *app_id);
-+int qcom_scm_qseecom_app_shutdown(u32 app_id);
 +int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listener);
 +int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *listener);
  int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  			      void *rsp, size_t rsp_size);
  
-@@ -149,6 +204,17 @@ static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
- 	return -EINVAL;
- }
- 
-+static inline int qcom_scm_qseecom_app_load(void *img, size_t mdt_len,
-+					    size_t img_len, u32 *app_id)
-+{
-+	return -EINVAL;
-+}
-+
-+static inline int qcom_scm_qseecom_app_shutdown(u32 app_id)
-+{
-+	return -EINVAL;
-+}
-+
- static inline int qcom_scm_qseecom_app_send(u32 app_id,
- 					    void *req, size_t req_size,
- 					    void *rsp, size_t rsp_size)
-@@ -156,6 +222,18 @@ static inline int qcom_scm_qseecom_app_send(u32 app_id,
+@@ -156,6 +208,18 @@ static inline int qcom_scm_qseecom_app_send(u32 app_id,
  	return -EINVAL;
  }
  
