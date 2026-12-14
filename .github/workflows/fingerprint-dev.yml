@@ -91,6 +91,12 @@ jobs:
             scripts/config --enable DEBUG_KERNEL \
               --enable PROVE_LOCKING --enable DEBUG_MUTEXES
           fi
+          scripts/config --enable TEE
+          scripts/config --enable QCOM_MDT_LOADER
+          scripts/config --enable QCOM_QSEECOM
+          scripts/config --enable QCOM_BERYLLIUM_FPC_TEST
+          scripts/config --enable QCOM_BERYLLIUM_FPC_TEE
+
           make olddefconfig
           if [[ "$LOCK_DEBUG" == true ]]; then
             grep -qx 'CONFIG_LOCKDEP=y' .config
