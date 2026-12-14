@@ -1,8 +1,8 @@
 diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
-index 54b9abf..4779c9d 100644
+index 54b9abf..7317226 100644
 --- a/drivers/firmware/qcom/Kconfig
 +++ b/drivers/firmware/qcom/Kconfig
-@@ -75,4 +75,18 @@ config QCOM_QSEECOM_UEFISECAPP
+@@ -75,4 +75,19 @@ config QCOM_QSEECOM_UEFISECAPP
  	  Select Y here to provide access to EFI variables on the aforementioned
  	  platforms.
  
@@ -16,7 +16,8 @@ index 54b9abf..4779c9d 100644
 +	  TrustZone or the SPI controller and does not perform authentication.
 +	  The sensor is not automatically powered on at probe. A root-only
 +	  diagnostic can check the fpcber firmware snapshot without loading it
-+	  into TrustZone.
++	  into TrustZone. The lifecycle state is shared with electrical controls;
++	  no live trusted application backend is enabled.
 +
 +	  Enabled by default only in this experimental development patch.
 +
@@ -30,12 +31,162 @@ index 74c6558..9e0af9f 100644
  obj-$(CONFIG_QCOM_PAS)		+= qcom_pas.o
  obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
 +obj-$(CONFIG_QCOM_BERYLLIUM_FPC_TEST) += qcom_beryllium_fpc_test.o
+diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h b/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h
+new file mode 100644
+index 0000000..9eda713
+--- /dev/null
++++ b/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h
+@@ -0,0 +1,144 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef FPC_LIFECYCLE_H
++#define FPC_LIFECYCLE_H
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/stddef.h>
++#include <linux/errno.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <errno.h>
++typedef uint32_t u32;
++#endif
++
++/* No SCM commands or user-facing interface. The backend is trusted kernel code.
++ * All operations, including hardware gating, require the same external mutex.
++ * Initialize once, before any backend operation; never reinitialize to recover
++ * from quarantine. The context and retained lease must outlive quarantine.
++ */
++enum fpc_lifecycle_state {
++	FPC_IDLE = 0, FPC_STARTING, FPC_ACTIVE, FPC_STOPPING, FPC_QUARANTINED, FPC_FOREIGN, FPC_UNVERIFIED,
++};
++enum fpc_backend_result {
++	FPC_NOT_SUBMITTED = 0, /* proven never submitted, not a transport error */
++	FPC_ABSENT, /* independently established absence; not -ENOENT alone */
++	FPC_PRESENT, FPC_STARTED, FPC_STOPPED, FPC_UNCERTAIN,
++	FPC_NOT_VISIBLE, /* completed lookup with no visible ID; may be resident */
++};
++struct fpc_lifecycle_ops {
++	/* prepare is local only; on error it must leave no allocations/references. */
++	int (*prepare)(void *ctx);
++	/* Fixed FPC application only; no arbitrary app name or user-supplied ID. */
++	/* Map an ordinary QSEECOM -ENOENT to FPC_NOT_VISIBLE, never
++	 * FPC_ABSENT without independent proof of absence. */
++	enum fpc_backend_result (*lookup)(void *ctx);
++	enum fpc_backend_result (*start)(void *ctx, u32 *id);
++	enum fpc_backend_result (*stop)(void *ctx, u32 id);
++	/* release is local only and is legal only with proven safe completion. */
++	void (*release)(void *ctx);
++};
++struct fpc_lifecycle {
++	enum fpc_lifecycle_state state;
++	const void *owner;
++	u32 id;
++	bool lease;
++};
++static inline bool fpc_lifecycle_hw_allowed(const struct fpc_lifecycle *s)
++{
++	return s->state == FPC_IDLE && !s->lease;
++}
++static inline int fpc_lifecycle_quarantine(struct fpc_lifecycle *s)
++{
++	s->state = FPC_QUARANTINED;
++	s->owner = NULL;
++	/* Preserve lease and any known ID; no release, stop, reset or retry. */
++	return -EIO;
++}
++static inline void fpc_lifecycle_release(struct fpc_lifecycle *s,
++		const struct fpc_lifecycle_ops *ops, void *ctx)
++{
++	ops->release(ctx);
++	s->lease = false;
++	s->id = 0;
++	s->owner = NULL;
++	s->state = FPC_IDLE;
++}
++static inline int fpc_lifecycle_begin(struct fpc_lifecycle *s,
++		const struct fpc_lifecycle_ops *ops, void *ctx, const void *owner)
++{
++	enum fpc_backend_result r;
++	u32 id = 0;
++	int ret;
++
++	if (s->state == FPC_QUARANTINED)
++		return -ESHUTDOWN;
++	if (!owner || !ops || !ops->prepare || !ops->lookup ||
++	    !ops->start || !ops->stop || !ops->release)
++		return -EINVAL;
++	if (s->state != FPC_IDLE || s->lease)
++		return -EBUSY;
++	s->state = FPC_STARTING;
++	s->owner = owner;
++	ret = ops->prepare(ctx);
++	if (ret) {
++		s->owner = NULL;
++		s->state = FPC_IDLE;
++		return ret < 0 ? ret : -EIO;
++	}
++	s->lease = true;
++	r = ops->lookup(ctx);
++	if (r == FPC_PRESENT) {
++		fpc_lifecycle_release(s, ops, ctx);
++		/* Do not allow electrical reset of a resident foreign app. */
++		s->state = FPC_FOREIGN;
++		return -EBUSY;
++	}
++	if (r == FPC_NOT_VISIBLE) {
++		/* Lookup completed but cannot establish exclusive ownership.
++		 * Do not start, adopt, or change electrical state. */
++		fpc_lifecycle_release(s, ops, ctx);
++		s->state = FPC_UNVERIFIED;
++		return -EOPNOTSUPP;
++	}
++	if (r == FPC_NOT_SUBMITTED) {
++		fpc_lifecycle_release(s, ops, ctx);
++		return -EAGAIN;
++	}
++	if (r != FPC_ABSENT)
++		return fpc_lifecycle_quarantine(s);
++	r = ops->start(ctx, &id);
++	if (r == FPC_NOT_SUBMITTED && !id) {
++		fpc_lifecycle_release(s, ops, ctx);
++		return -EAGAIN;
++	}
++	if (r != FPC_STARTED || !id)
++		return fpc_lifecycle_quarantine(s);
++	s->id = id;
++	s->state = FPC_ACTIVE;
++	return 0;
++}
++static inline int fpc_lifecycle_end(struct fpc_lifecycle *s,
++		const struct fpc_lifecycle_ops *ops, void *ctx, const void *owner)
++{
++	if (s->state == FPC_QUARANTINED)
++		return -ESHUTDOWN;
++	if (s->state == FPC_IDLE)
++		return -ENOENT;
++	if (s->state != FPC_ACTIVE)
++		return -EBUSY;
++	if (!owner || s->owner != owner)
++		return -EPERM;
++	if (!s->id || !s->lease || !ops || !ops->stop || !ops->release)
++		return fpc_lifecycle_quarantine(s);
++	s->state = FPC_STOPPING;
++	/* Even a proven non-submission leaves an active application resident.
++	 * Conservatively retain the lease and reject further operations.
++	 */
++	if (ops->stop(ctx, s->id) != FPC_STOPPED)
++		return fpc_lifecycle_quarantine(s);
++	fpc_lifecycle_release(s, ops, ctx);
++	return 0;
++}
++#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_test.c b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
 new file mode 100644
-index 0000000..7a0bf66
+index 0000000..d474d65
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,464 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Poco F1 fingerprint electrical-control test driver.
@@ -62,12 +213,16 @@ index 0000000..7a0bf66
 +#include <linux/unaligned.h>
 +#include <linux/sysfs.h>
 +
++#include "qcom_beryllium_fpc_lifecycle.h"
++
 +struct fpc1020_data {
 +	struct device *dev;
 +	struct gpio_desc *reset;
 +	struct gpio_desc *power;
 +	struct gpio_desc *irq_gpio;
 +	struct mutex lock;
++	/* Same lock for lifecycle and all electrical control operations. */
++	struct fpc_lifecycle lifecycle;
 +	struct clk_bulk_data clocks[2];
 +	bool clocks_enabled;
 +	atomic64_t irq_count;
@@ -76,6 +231,18 @@ index 0000000..7a0bf66
 +	bool power_touched;
 +	bool prepared;
 +};
++
++/* Electrical controls remain diagnostic-only; no live backend is installed.
++ * Gate manual operations and shutdown on the shared lifecycle state.
++ * Internal rollback is part of an already-authorized electrical operation.
++ */
++static int fpc_manual_allowed(struct fpc1020_data *f)
++{
++	lockdep_assert_held(&f->lock);
++	if (f->lifecycle.state == FPC_QUARANTINED)
++		return -ESHUTDOWN;
++	return fpc_lifecycle_hw_allowed(&f->lifecycle) ? 0 : -EBUSY;
++}
 +
 +/* Caller holds lock. IRQ handler does not take this lock. */
 +static int fpc_power_off(struct fpc1020_data *f)
@@ -169,12 +336,16 @@ index 0000000..7a0bf66
 +	int rc;
 +
 +	mutex_lock(&f->lock);
++	rc = fpc_manual_allowed(f);
++	if (rc)
++		goto out;
 +	if (sysfs_streq(buf, "enable"))
 +		rc = fpc_power_on(f);
 +	else if (sysfs_streq(buf, "disable"))
 +		rc = fpc_power_off(f);
 +	else
 +		rc = -EINVAL;
++out:
 +	mutex_unlock(&f->lock);
 +	return rc ? rc : count;
 +}
@@ -190,6 +361,9 @@ index 0000000..7a0bf66
 +	if (!sysfs_streq(buf, "reset"))
 +		return -EINVAL;
 +	mutex_lock(&f->lock);
++	rc = fpc_manual_allowed(f);
++	if (rc)
++		goto out;
 +	if (!f->prepared) {
 +		rc = -EHOSTDOWN;
 +		goto out;
@@ -333,6 +507,9 @@ index 0000000..7a0bf66
 +	int ret;
 +
 +	mutex_lock(&f->lock);
++	ret = fpc_manual_allowed(f);
++	if (ret)
++		goto out;
 +	if (f->prepared || f->power_touched) {
 +		ret = -EBUSY;
 +		goto out;
@@ -350,7 +527,23 @@ index 0000000..7a0bf66
 +}
 +static DEVICE_ATTR(firmware_info, 0400, firmware_info_show, NULL);
 +
++/* Report the actual availability of this build, not firmware capabilities. */
++static ssize_t transport_state_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct fpc1020_data *f = dev_get_drvdata(dev);
++	bool idle;
++
++	mutex_lock(&f->lock);
++	idle = fpc_lifecycle_hw_allowed(&f->lifecycle);
++	mutex_unlock(&f->lock);
++	return sysfs_emit(buf, "backend=unavailable lifecycle=%s\n",
++			  idle ? "idle" : "blocked");
++}
++static DEVICE_ATTR(transport_state, 0400, transport_state_show, NULL);
++
 +static struct attribute *fpc_attrs[] = {
++	&dev_attr_transport_state.attr,
 +	&dev_attr_firmware_info.attr,
 +	&dev_attr_device_prepare.attr,
 +	&dev_attr_hw_reset.attr,
@@ -424,7 +617,9 @@ index 0000000..7a0bf66
 +	int rc;
 +
 +	mutex_lock(&f->lock);
-+	rc = fpc_power_off(f);
++	rc = fpc_manual_allowed(f);
++	if (!rc)
++		rc = fpc_power_off(f);
 +	mutex_unlock(&f->lock);
 +	if (rc)
 +		dev_warn(&pdev->dev, "shutdown GPIO cleanup: %d\n", rc);
@@ -449,6 +644,7 @@ index 0000000..7a0bf66
 +	.driver = {
 +		.name = "beryllium-fpc-test",
 +		.of_match_table = fpc1020_of_match,
++		.suppress_bind_attrs = true,
 +	},
 +};
 +module_platform_driver(fpc1020_driver);
