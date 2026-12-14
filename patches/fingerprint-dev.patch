@@ -1,5 +1,5 @@
 diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
-index 54b9abf..31fdc91 100644
+index 54b9abfb6aadf066ec5e5b04d0834a427eb9b02e..31fdc911813480156c9671ed4d3557cd854f094d 100644
 --- a/drivers/firmware/qcom/Kconfig
 +++ b/drivers/firmware/qcom/Kconfig
 @@ -75,4 +75,20 @@ config QCOM_QSEECOM_UEFISECAPP
@@ -24,7 +24,7 @@ index 54b9abf..31fdc91 100644
 +
  endmenu
 diff --git a/drivers/firmware/qcom/Makefile b/drivers/firmware/qcom/Makefile
-index 74c6558..9e0af9f 100644
+index 74c655856b0c2aaba830d98840b8821b48396407..9e0af9fc18ec6b036d476252978cc35d9c23157e 100644
 --- a/drivers/firmware/qcom/Makefile
 +++ b/drivers/firmware/qcom/Makefile
 @@ -10,3 +10,4 @@ obj-$(CONFIG_QCOM_QSEECOM)	+= qcom_qseecom.o
@@ -32,9 +32,154 @@ index 74c6558..9e0af9f 100644
  obj-$(CONFIG_QCOM_PAS)		+= qcom_pas.o
  obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
 +obj-$(CONFIG_QCOM_BERYLLIUM_FPC_TEST) += qcom_beryllium_fpc_test.o
+diff --git a/drivers/firmware/qcom/fpc_pm_gate.h b/drivers/firmware/qcom/fpc_pm_gate.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1ac23323fc46a05d2191caa631670acaa5306c4
+--- /dev/null
++++ b/drivers/firmware/qcom/fpc_pm_gate.h
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#ifndef BERYLLIUM_PM_GATE_H
++#define BERYLLIUM_PM_GATE_H
++/* Device mutex serializes admission and PM transitions. Never reset a
++ * foreign or uncertain session as a side effect of system sleep. */
++static inline int fpc_admit(bool halted, bool suspended)
++{
++	if (halted)
++		return -ESHUTDOWN;
++	return suspended ? -EHOSTDOWN : 0;
++}
++
++static inline int fpc_suspend_gate(bool *suspended, bool halted,
++				   const struct fpc_lifecycle *life,
++				   bool powered, bool irq, bool clocks)
++{
++	if (halted)
++		return -ESHUTDOWN;
++	if (!fpc_lifecycle_hw_allowed(life) || powered || irq || clocks)
++		return -EBUSY;
++	*suspended = true;
++	return 0;
++}
++
++static inline void fpc_resume_gate(bool *suspended)
++{
++	*suspended = false;
++}
++#endif
+diff --git a/drivers/firmware/qcom/irq_model.h b/drivers/firmware/qcom/irq_model.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5febfa4f9c55df79dbbebbe582aff9938cda33dc
+--- /dev/null
++++ b/drivers/firmware/qcom/irq_model.h
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Offline only. Caller supplies monotonic milliseconds and serialized samples.
++ * Create one wait per arm. Carry the previous count across arms. */
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/errno.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++#include <errno.h>
++#endif
++enum irq_result { WAITING, BASELINE, EDGE };
++struct irq_wait {
++    uint64_t since, count;
++    bool low;
++    int terminal;
++};
++static int sample_irq(struct irq_wait *w, uint64_t now, uint64_t before,
++                      int level, uint64_t after, bool cancel)
++{
++    if (w->terminal)
++        return w->terminal;
++    if (cancel)
++        return w->terminal = -ECANCELED;
++    if (now < w->since || before < w->count || after < before ||
++        (level != 0 && level != 1))
++        return w->terminal = -EINVAL;
++    if (now - w->since >= (w->low ? 15000u : 3000u))
++        return w->terminal = -ETIMEDOUT;
++    if (before != after)
++        return WAITING;
++    if (level && w->low && before > w->count) {
++        w->count = before;
++        return w->terminal = EDGE;
++    }
++    w->count = before;
++    if (!level && !w->low) {
++        w->low = true;
++        w->since = now;
++        return BASELINE;
++    }
++    return WAITING;
++}
+diff --git a/drivers/firmware/qcom/presence_flow.h b/drivers/firmware/qcom/presence_flow.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cd821f503aaa7547cee667c86318ea51bfd22b8
+--- /dev/null
++++ b/drivers/firmware/qcom/presence_flow.h
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#ifndef BERYLLIUM_PRESENCE_FLOW_H
++#define BERYLLIUM_PRESENCE_FLOW_H
++/* Internal synchronous flow. Caller owns the device lock and a live lease.
++ * next advances only the backend's fixed sequence. No public command API.
++ * finish must refuse to stop a quarantined session. */
++struct presence_flow {
++	int (*next)(void *ctx);
++	int (*settle)(void *ctx);
++	int (*edge)(void *ctx);
++	bool (*cancelled)(void *ctx);
++	int (*finish)(void *ctx);
++};
++
++static int run_presence_flow(const struct presence_flow *ops, void *ctx)
++{
++	int i, ret = 0, cleanup;
++
++	for (i = 0; i < 3; i++) {
++		if (ops->cancelled(ctx)) {
++			ret = -ECANCELED;
++			goto out;
++		}
++		ret = ops->next(ctx);
++		if (ret)
++			goto out;
++	}
++	ret = ops->settle(ctx);
++	if (ret)
++		goto out;
++	for (i = 0; i < 2; i++) {
++		if (ops->cancelled(ctx)) {
++			ret = -ECANCELED;
++			goto out;
++		}
++		ret = ops->next(ctx);
++		if (ret)
++			goto out;
++		ret = ops->edge(ctx);
++		/* Once release is armed, complete it even on a failed wait. */
++		if (i == 1) {
++			cleanup = ops->next(ctx);
++			if (cleanup)
++				ret = cleanup;
++		}
++		if (ret)
++			goto out;
++	}
++	if (ops->cancelled(ctx))
++		ret = -ECANCELED;
++out:
++	cleanup = ops->finish(ctx);
++	return cleanup ? cleanup : ret;
++}
++#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
 new file mode 100644
-index 0000000..62bcf73
+index 0000000000000000000000000000000000000000..62bcf734b4c26af4a81f40f58203d5defaf58720
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
 @@ -0,0 +1,11 @@
@@ -51,7 +196,7 @@ index 0000000..62bcf73
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h b/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h
 new file mode 100644
-index 0000000..9eda713
+index 0000000000000000000000000000000000000000..9eda713a425714e451db2756003109cd192f8b39
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h
 @@ -0,0 +1,144 @@
@@ -201,10 +346,10 @@ index 0000000..9eda713
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_test.c b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
 new file mode 100644
-index 0000000..ad1d85c
+index 0000000000000000000000000000000000000000..6c053f5035a66b267932258c8137b0aeeca69779
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,914 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Poco F1 fingerprint electrical-control test driver.
@@ -215,6 +360,8 @@ index 0000000..ad1d85c
 + * activation path; no SPI transfers or live TrustZone calls.
 + */
 +#include <linux/atomic.h>
++#include <linux/pm.h>
++#include <linux/sched/signal.h>
 +#include <linux/clk.h>
 +#include <linux/delay.h>
 +#include <linux/elf.h>
@@ -236,6 +383,7 @@ index 0000000..ad1d85c
 +#include <linux/sysfs.h>
 +
 +#include "qcom_beryllium_fpc_lifecycle.h"
++#include "fpc_pm_gate.h"
 +#include "qcom_beryllium_fpc_backend.h"
 +
 +struct fpc1020_data {
@@ -244,6 +392,8 @@ index 0000000..ad1d85c
 +	struct gpio_desc *power;
 +	struct gpio_desc *irq_gpio;
 +	struct mutex lock;
++	atomic_t halt;
++	bool suspended;
 +	/* Same lock for lifecycle and all electrical control operations. */
 +	struct fpc_lifecycle lifecycle;
 +	struct qcom_tzmem_pool *image_pool, *io_pool;
@@ -264,12 +414,21 @@ index 0000000..ad1d85c
 + * Gate manual operations and shutdown on the shared lifecycle state.
 + * Internal rollback is part of an already-authorized electrical operation.
 + */
-+static int fpc_manual_allowed(struct fpc1020_data *f)
++static int fpc_idle_locked(struct fpc1020_data *f)
 +{
 +	lockdep_assert_held(&f->lock);
 +	if (f->lifecycle.state == FPC_QUARANTINED)
 +		return -ESHUTDOWN;
 +	return fpc_lifecycle_hw_allowed(&f->lifecycle) ? 0 : -EBUSY;
++}
++
++static int fpc_manual_allowed(struct fpc1020_data *f)
++{
++	int ret;
++
++	lockdep_assert_held(&f->lock);
++	ret = fpc_admit(atomic_read(&f->halt), f->suspended);
++	return ret ? ret : fpc_idle_locked(f);
 +}
 +
 +/* Caller holds lock. IRQ handler does not take this lock. */
@@ -417,7 +576,14 @@ index 0000000..ad1d85c
 +			char *buf)
 +{
 +	struct fpc1020_data *f = dev_get_drvdata(dev);
-+	int level = gpiod_get_value_cansleep(f->irq_gpio);
++	int level;
++
++	if (!mutex_trylock(&f->lock))
++		return -EBUSY;
++	level = fpc_manual_allowed(f);
++	if (!level)
++		level = gpiod_get_value_cansleep(f->irq_gpio);
++	mutex_unlock(&f->lock);
 +
 +	return level < 0 ? level : sysfs_emit(buf, "%d\n", level);
 +}
@@ -692,7 +858,7 @@ index 0000000..ad1d85c
 +	.release = fpc_backend_release,
 +};
 +
-+/* No callers until both machine validation and ownership are established. */
++/* Only the dormant, internal presence flow uses these helpers. */
 +static int __maybe_unused fpc_backend_begin(struct fpc1020_data *f,
 +		const void *owner)
 +{
@@ -838,6 +1004,135 @@ index 0000000..ad1d85c
 +};
 +static const struct attribute_group fpc_group = { .attrs = fpc_attrs };
 +
++/* Compile-only adapter. One sample per invocation, no wait under lock.
++ * Caller must pin the session and device between samples. */
++#include "irq_model.h"
++static int __maybe_unused fpc_sample_owned_irq(struct fpc1020_data *f,
++		const void *owner, struct irq_wait *w, bool cancelled)
++{
++	s64 before, after;
++	int level;
++
++	lockdep_assert_held(&f->lock);
++	if (!owner || f->lifecycle.owner != owner)
++		return -EPERM;
++	if (f->lifecycle.state != FPC_ACTIVE || !f->lifecycle.lease ||
++	    !f->lifecycle.id || !f->prepared || !f->irq_enabled)
++		return -ESHUTDOWN;
++	if (w->terminal)
++		return w->terminal;
++	if (cancelled)
++		return w->terminal = -ECANCELED;
++	before = atomic64_read(&f->irq_count);
++	level = gpiod_get_value_cansleep(f->irq_gpio);
++	after = atomic64_read(&f->irq_count);
++	if (level < 0)
++		return w->terminal = level;
++	if (before < 0 || after < 0)
++		return w->terminal = -EOVERFLOW;
++	return sample_irq(w, ktime_to_ms(ktime_get()), before, level, after, false);
++}
++
++#include "presence_flow.h"
++
++struct fpc_run {
++	struct fpc1020_data *f;
++	u64 count;
++};
++
++static bool fpc_run_cancelled(void *ctx)
++{
++	struct fpc_run *r = ctx;
++
++	return atomic_read(&r->f->halt) || signal_pending(current);
++}
++
++static int fpc_run_next(void *ctx)
++{
++	struct fpc_run *r = ctx;
++	struct fpc_presence_reply reply;
++
++	return fpc_backend_next(r->f, r, &reply);
++}
++
++static int fpc_run_settle(void *ctx)
++{
++	int i;
++
++	for (i = 0; i < 200; i++) {
++		if (fpc_run_cancelled(ctx))
++			return -ECANCELED;
++		usleep_range(10000, 11000);
++	}
++	return 0;
++}
++
++static int fpc_run_edge(void *ctx)
++{
++	struct fpc_run *r = ctx;
++	struct irq_wait w = {
++		.since = ktime_to_ms(ktime_get()),
++		.count = r->count,
++	};
++	int ret;
++
++	for (;;) {
++		ret = fpc_sample_owned_irq(r->f, r, &w, fpc_run_cancelled(r));
++		if (ret < 0)
++			return ret;
++		if (ret == EDGE) {
++			r->count = w.count;
++			return 0;
++		}
++		usleep_range(5000, 6000);
++	}
++}
++
++static int fpc_run_finish(void *ctx)
++{
++	struct fpc_run *r = ctx;
++
++	/* Lifecycle end returns without a stop call after quarantine. */
++	return fpc_backend_end(r->f, r);
++}
++
++static const struct presence_flow fpc_flow_ops = {
++	.next = fpc_run_next,
++	.settle = fpc_run_settle,
++	.edge = fpc_run_edge,
++	.cancelled = fpc_run_cancelled,
++	.finish = fpc_run_finish,
++};
++
++/* Compile only. No caller or userspace entry. A future caller must hold a
++ * device lifetime reference and establish exclusive transport ownership.
++ * Synchronous owner never escapes the call. IRQ thread takes no mutex.
++ * Hold the sleepable device mutex for the cycle, including polling, so
++ * shutdown can signal halt then drain the owner before devm teardown.
++ */
++static int __used noinline fpc_presence_once(struct fpc1020_data *f)
++{
++	struct fpc_run run = { .f = f };
++	int ret;
++
++	if (!mutex_trylock(&f->lock))
++		return -EBUSY;
++	ret = fpc_admit(atomic_read(&f->halt), f->suspended);
++	if (ret)
++		goto unlock;
++	if (fpc_run_cancelled(&run))
++		ret = -ECANCELED;
++	else if (!f->irq_enabled)
++		ret = -EHOSTDOWN;
++	else
++		ret = fpc_backend_begin(f, &run);
++	if (!ret)
++		ret = run_presence_flow(&fpc_flow_ops, &run);
++unlock:
++	mutex_unlock(&f->lock);
++	return ret;
++}
++
 +static irqreturn_t fpc_irq_handler(int irq, void *data)
 +{
 +	struct fpc1020_data *f = data;
@@ -859,6 +1154,7 @@ index 0000000..ad1d85c
 +		return -ENOMEM;
 +	f->dev = dev;
 +	mutex_init(&f->lock);
++	atomic_set(&f->halt, 0);
 +	atomic64_set(&f->irq_count, 0);
 +	platform_set_drvdata(pdev, f);
 +
@@ -901,8 +1197,9 @@ index 0000000..ad1d85c
 +	struct fpc1020_data *f = platform_get_drvdata(pdev);
 +	int rc;
 +
++	atomic_set(&f->halt, 1);
 +	mutex_lock(&f->lock);
-+	rc = fpc_manual_allowed(f);
++	rc = fpc_idle_locked(f);
 +	if (!rc)
 +		rc = fpc_power_off(f);
 +	mutex_unlock(&f->lock);
@@ -912,6 +1209,9 @@ index 0000000..ad1d85c
 +
 +static void fpc1020_remove(struct platform_device *pdev)
 +{
++	struct fpc1020_data *f = platform_get_drvdata(pdev);
++
++	atomic_set(&f->halt, 1);
 +	sysfs_remove_group(&pdev->dev.kobj, &fpc_group);
 +	fpc1020_shutdown(pdev);
 +}
@@ -922,6 +1222,33 @@ index 0000000..ad1d85c
 +};
 +MODULE_DEVICE_TABLE(of, fpc1020_of_match);
 +
++/* Reject busy suspend instead of waiting behind a secure call. */
++static int fpc_system_suspend(struct device *dev)
++{
++	struct fpc1020_data *f = dev_get_drvdata(dev);
++	int ret;
++
++	if (!mutex_trylock(&f->lock))
++		return -EBUSY;
++	ret = fpc_suspend_gate(&f->suspended, atomic_read(&f->halt),
++			       &f->lifecycle, f->prepared || f->power_touched,
++			       f->irq_enabled, f->clocks_enabled);
++	mutex_unlock(&f->lock);
++	return ret;
++}
++
++static int fpc_system_resume(struct device *dev)
++{
++	struct fpc1020_data *f = dev_get_drvdata(dev);
++
++	mutex_lock(&f->lock);
++	fpc_resume_gate(&f->suspended);
++	mutex_unlock(&f->lock);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(fpc_pm_ops, fpc_system_suspend, fpc_system_resume);
++
 +static struct platform_driver fpc1020_driver = {
 +	.probe = fpc1020_probe,
 +	.remove = fpc1020_remove,
@@ -930,6 +1257,7 @@ index 0000000..ad1d85c
 +		.name = "beryllium-fpc-test",
 +		.of_match_table = fpc1020_of_match,
 +		.suppress_bind_attrs = true,
++		.pm = pm_sleep_ptr(&fpc_pm_ops),
 +	},
 +};
 +module_platform_driver(fpc1020_driver);
@@ -937,7 +1265,7 @@ index 0000000..ad1d85c
 +MODULE_DESCRIPTION("Poco F1 fingerprint GPIO, IRQ and clock test driver");
 +MODULE_LICENSE("GPL v2");
 diff --git a/drivers/firmware/qcom/qcom_scm-smc.c b/drivers/firmware/qcom/qcom_scm-smc.c
-index 127365a..8779b03 100644
+index 127365ab11fc24deec942deeb3c6840783a06df3..8779b03208a305436801962dec750bede5036d70 100644
 --- a/drivers/firmware/qcom/qcom_scm-smc.c
 +++ b/drivers/firmware/qcom/qcom_scm-smc.c
 @@ -209,6 +209,12 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
@@ -954,7 +1282,7 @@ index 127365a..8779b03 100644
  
  	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749..078865a 100644
+index e246749363baba52a91067535ea9f31322258f17..078865ac5ca43a8993a9441bc85e89217e1ea54c 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -36,6 +36,7 @@
@@ -1272,7 +1600,7 @@ index e246749..078865a 100644
  {
  	struct platform_device *qseecom_dev = data;
 diff --git a/drivers/firmware/qcom/qcom_scm.h b/drivers/firmware/qcom/qcom_scm.h
-index 06d7508..ec4c386 100644
+index 06d750814d091947c817ed7b0dc791aee930f98a..ec4c386008e5235ef67bd1f6f6f67dce12251c1d 100644
 --- a/drivers/firmware/qcom/qcom_scm.h
 +++ b/drivers/firmware/qcom/qcom_scm.h
 @@ -66,6 +66,49 @@ struct qcom_scm_res {
@@ -1326,7 +1654,7 @@ index 06d7508..ec4c386 100644
  int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending);
  
 diff --git a/drivers/firmware/qcom/qcom_tzmem.c b/drivers/firmware/qcom/qcom_tzmem.c
-index 629d6d5..ca8b9b6 100644
+index 629d6d5326b42bff091859876e9595aee8b331e0..ca8b9b6fb43c9815772b3d91c91c5b7ad8a6b5cd 100644
 --- a/drivers/firmware/qcom/qcom_tzmem.c
 +++ b/drivers/firmware/qcom/qcom_tzmem.c
 @@ -42,7 +42,9 @@ struct qcom_tzmem_pool {
