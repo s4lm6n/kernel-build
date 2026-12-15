@@ -1,5 +1,5 @@
 diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
-index 54b9abfb6aadf066ec5e5b04d0834a427eb9b02e..9958deb558587aea6e57954124c5979fc45179a2 100644
+index 54b9abf..9958deb 100644
 --- a/drivers/firmware/qcom/Kconfig
 +++ b/drivers/firmware/qcom/Kconfig
 @@ -75,4 +75,31 @@ config QCOM_QSEECOM_UEFISECAPP
@@ -35,7 +35,7 @@ index 54b9abfb6aadf066ec5e5b04d0834a427eb9b02e..9958deb558587aea6e57954124c5979f
 +
  endmenu
 diff --git a/drivers/firmware/qcom/Makefile b/drivers/firmware/qcom/Makefile
-index 74c655856b0c2aaba830d98840b8821b48396407..99fbf0a322b93ae618b9e939c67c35f6d88fc38d 100644
+index 74c6558..99fbf0a 100644
 --- a/drivers/firmware/qcom/Makefile
 +++ b/drivers/firmware/qcom/Makefile
 @@ -10,3 +10,5 @@ obj-$(CONFIG_QCOM_QSEECOM)	+= qcom_qseecom.o
@@ -46,7 +46,7 @@ index 74c655856b0c2aaba830d98840b8821b48396407..99fbf0a322b93ae618b9e939c67c35f6
 +obj-$(CONFIG_QCOM_BERYLLIUM_FPC_TEE) += qseecomtee.o
 diff --git a/drivers/firmware/qcom/fpc_pm_gate.h b/drivers/firmware/qcom/fpc_pm_gate.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..a1ac23323fc46a05d2191caa631670acaa5306c4
+index 0000000..a1ac233
 --- /dev/null
 +++ b/drivers/firmware/qcom/fpc_pm_gate.h
 @@ -0,0 +1,29 @@
@@ -81,7 +81,7 @@ index 0000000000000000000000000000000000000000..a1ac23323fc46a05d2191caa631670ac
 +#endif
 diff --git a/drivers/firmware/qcom/fpc_registry.h b/drivers/firmware/qcom/fpc_registry.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..9a25e330ef689de17848de2df5b7292b5cc746e9
+index 0000000..9a25e33
 --- /dev/null
 +++ b/drivers/firmware/qcom/fpc_registry.h
 @@ -0,0 +1,67 @@
@@ -154,7 +154,7 @@ index 0000000000000000000000000000000000000000..9a25e330ef689de17848de2df5b7292b
 +#endif
 diff --git a/drivers/firmware/qcom/irq_model.h b/drivers/firmware/qcom/irq_model.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9813f02d369440c395fd2dc2ca3d63c2f77f8a9
+index 0000000..e9813f0
 --- /dev/null
 +++ b/drivers/firmware/qcom/irq_model.h
 @@ -0,0 +1,43 @@
@@ -203,7 +203,7 @@ index 0000000000000000000000000000000000000000..e9813f02d369440c395fd2dc2ca3d63c
 +}
 diff --git a/drivers/firmware/qcom/presence_flow.h b/drivers/firmware/qcom/presence_flow.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..3cd821f503aaa7547cee667c86318ea51bfd22b8
+index 0000000..3cd821f
 --- /dev/null
 +++ b/drivers/firmware/qcom/presence_flow.h
 @@ -0,0 +1,55 @@
@@ -264,7 +264,7 @@ index 0000000000000000000000000000000000000000..3cd821f503aaa7547cee667c86318ea5
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..fdec8a59985d5345119139c13071e0cb94327903
+index 0000000..fdec8a5
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
 @@ -0,0 +1,35 @@
@@ -305,7 +305,7 @@ index 0000000000000000000000000000000000000000..fdec8a59985d5345119139c13071e0cb
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h b/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..7473cec4b57b7ac0e51e34ee06f7321933da74f0
+index 0000000..7473cec
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_lifecycle.h
 @@ -0,0 +1,158 @@
@@ -469,10 +469,10 @@ index 0000000000000000000000000000000000000000..7473cec4b57b7ac0e51e34ee06f73219
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_test.c b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a40e69daa30812d6b5f563870d07dda4adebb99
+index 0000000..ebd251d
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
-@@ -0,0 +1,1246 @@
+@@ -0,0 +1,1270 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Poco F1 fingerprint electrical-control test driver.
@@ -1156,6 +1156,20 @@ index 0000000000000000000000000000000000000000..3a40e69daa30812d6b5f563870d07dda
 +	s32 transport_status, ta_status;
 +};
 +
++#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++/* Called under f->lock. Never hold receiver locks across the SCM call. */
++static bool fpc_transport_current(struct fpc1020_data *f)
++{
++	struct fpc_tee_lease *lease = &f->tee_lease;
++
++	if (!lease->id || !lease->gen || lease->id != f->lifecycle.id)
++		return false;
++	if (qcom_scm_fpc_trial())
++		return !lease->ctx;
++	return fpc_tee_connected(lease);
++}
++#endif
++
 +static int __maybe_unused fpc_backend_next(struct fpc1020_data *f,
 +		const void *owner, struct fpc_presence_reply *reply)
 +{
@@ -1195,6 +1209,10 @@ index 0000000000000000000000000000000000000000..3a40e69daa30812d6b5f563870d07dda
 +	req[1] = cpu_to_le32(lower_32_bits(phys));
 +	rsp[0] = cpu_to_le32(U32_MAX);
 +#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++	if (!fpc_transport_current(f)) {
++		f->next = ARRAY_SIZE(stages);
++		return -ENOTCONN;
++	}
 +	ret = qcom_scm_fpc_send_owned(f->tee_lease.id, f->tee_lease.gen, req, 64, rsp, 64);
 +#else
 +	ret = qcom_scm_qseecom_app_send(f->lifecycle.id, req, 64, rsp, 64);
@@ -1203,6 +1221,12 @@ index 0000000000000000000000000000000000000000..3a40e69daa30812d6b5f563870d07dda
 +		dev_err(f->dev, "FPC step %u transport failed: %d\n", reply->stage, ret);
 +		goto uncertain;
 +	}
++#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++	if (!fpc_transport_current(f)) {
++		f->next = ARRAY_SIZE(stages);
++		return -ENOTCONN;
++	}
++#endif
 +	reply->transport_status = (s32)le32_to_cpu(rsp[0]);
 +	reply->ta_status = (s32)le32_to_cpu(payload[2]);
 +	if (reply->stage == 6)
@@ -1720,7 +1744,7 @@ index 0000000000000000000000000000000000000000..3a40e69daa30812d6b5f563870d07dda
 +MODULE_DESCRIPTION("Poco F1 fingerprint GPIO, IRQ and clock test driver");
 +MODULE_LICENSE("GPL v2");
 diff --git a/drivers/firmware/qcom/qcom_scm-smc.c b/drivers/firmware/qcom/qcom_scm-smc.c
-index 127365ab11fc24deec942deeb3c6840783a06df3..8779b03208a305436801962dec750bede5036d70 100644
+index 127365a..8779b03 100644
 --- a/drivers/firmware/qcom/qcom_scm-smc.c
 +++ b/drivers/firmware/qcom/qcom_scm-smc.c
 @@ -209,6 +209,12 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
@@ -1737,7 +1761,7 @@ index 127365ab11fc24deec942deeb3c6840783a06df3..8779b03208a305436801962dec750bed
  
  	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749363baba52a91067535ea9f31322258f17..fa5f7116c7472747ba1e8f76c6297374b9602111 100644
+index e246749..fa5f711 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -36,6 +36,7 @@
@@ -2653,7 +2677,7 @@ index e246749363baba52a91067535ea9f31322258f17..fa5f7116c7472747ba1e8f76c6297374
  
  #else /* CONFIG_QCOM_QSEECOM */
 diff --git a/drivers/firmware/qcom/qcom_scm.h b/drivers/firmware/qcom/qcom_scm.h
-index 06d750814d091947c817ed7b0dc791aee930f98a..ec4c386008e5235ef67bd1f6f6f67dce12251c1d 100644
+index 06d7508..ec4c386 100644
 --- a/drivers/firmware/qcom/qcom_scm.h
 +++ b/drivers/firmware/qcom/qcom_scm.h
 @@ -66,6 +66,49 @@ struct qcom_scm_res {
@@ -2707,7 +2731,7 @@ index 06d750814d091947c817ed7b0dc791aee930f98a..ec4c386008e5235ef67bd1f6f6f67dce
  int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending);
  
 diff --git a/drivers/firmware/qcom/qcom_tzmem.c b/drivers/firmware/qcom/qcom_tzmem.c
-index 629d6d5326b42bff091859876e9595aee8b331e0..ca8b9b6fb43c9815772b3d91c91c5b7ad8a6b5cd 100644
+index 629d6d5..ca8b9b6 100644
 --- a/drivers/firmware/qcom/qcom_tzmem.c
 +++ b/drivers/firmware/qcom/qcom_tzmem.c
 @@ -42,7 +42,9 @@ struct qcom_tzmem_pool {
@@ -2878,10 +2902,10 @@ index 629d6d5326b42bff091859876e9595aee8b331e0..ca8b9b6fb43c9815772b3d91c91c5b7a
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10b399144e
+index 0000000..0adb933
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,1932 @@
+@@ -0,0 +1,1959 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -3925,10 +3949,12 @@ index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10
 +				struct tee_context *ctx);
 +
 +static int fpc_interrupt_receiver(struct qseecom_tee_supp *supp,
-+				  struct tee_context *ctx)
++				  struct tee_context *ctx, u32 epoch)
 +{
 +	scoped_guard(mutex, &supp->mutex) {
-+		/* A request may have arrived after the interrupted wait. */
++		/* A restarted receiver may reuse the same context. */
++		if (supp->epoch != epoch)
++			return -ENOTCONN;
 +		fpc_detach_receiver(supp, ctx);
 +	}
 +	wake_up_all(&supp->wq);
@@ -3977,7 +4003,7 @@ index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10
 +	init_waitqueue_head(&s.wq);
 +	init_waitqueue_func_entry(&obs.entry, fpc62_wake);
 +	add_wait_queue(&s.wq, &obs.entry);
-+	rc = fpc_interrupt_receiver(&s, &owner);
++	rc = fpc_interrupt_receiver(&s, &owner, s.epoch);
 +	remove_wait_queue(&s.wq, &obs.entry);
 +	mutex_destroy(&s.mutex);
 +
@@ -3994,6 +4020,24 @@ index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10
 +			    QSEECOM_LISTENER_FAILURE);
 +}
 +
++static bool __init fpc75_reconnect_test(void)
++{
++	struct tee_context owner = {};
++	struct qseecom_tee_listener listener = {};
++	struct qseecom_tee_supp s = {
++		.recv_ctx = &owner, .epoch = 2,
++		.req = &listener, .pending = true,
++	};
++	int rc;
++
++	mutex_init(&s.mutex);
++	init_waitqueue_head(&s.wq);
++	rc = fpc_interrupt_receiver(&s, &owner, 1);
++	mutex_destroy(&s.mutex);
++	return rc == -ENOTCONN && s.recv_ctx == &owner && s.pending &&
++	       !s.answered && s.req == &listener;
++}
++
 +static int __init fpc62_boot_test(void)
 +{
 +	int i;
@@ -4007,6 +4051,11 @@ index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10
 +		}
 +	}
 +	pr_info("fpc62: receiver selftest PASS 4/4\n");
++	if (!fpc75_reconnect_test()) {
++		pr_err("fpc75: receiver reconnect FAIL\n");
++		return 0;
++	}
++	pr_info("fpc75: receiver reconnect PASS\n");
 +	return 0;
 +}
 +late_initcall(fpc62_boot_test);
@@ -4020,7 +4069,7 @@ index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10
 +	struct qseecom_tee_supp *supp = &qtee->supp;
 +	struct qseecom_tee_listener *listener;
 +	unsigned int i;
-+	u32 gen = 0;
++	u32 gen = 0, epoch;
 +
 +	/*
 +	 * The core resolved any memref the caller passed and took a reference
@@ -4056,12 +4105,13 @@ index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10
 +				return -EBUSY;
 +			if (supp->epoch == U32_MAX)
 +				return -EOVERFLOW;
-+			supp->epoch++;
++			WRITE_ONCE(supp->epoch, supp->epoch + 1);
 +			WRITE_ONCE(supp->recv_ctx, ctx);
 +			wake_up_all(&supp->wq);
 +		} else if (supp->recv_ctx != ctx) {
 +			return -EBUSY;
 +		}
++		epoch = supp->epoch;
 +	}
 +
 +	/*
@@ -4076,7 +4126,7 @@ index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10
 +	 */
 +	while (true) {
 +		scoped_guard(mutex, &supp->mutex) {
-+			if (supp->recv_ctx != ctx)
++			if (supp->recv_ctx != ctx || supp->epoch != epoch)
 +				return -ENOTCONN;
 +			listener = supp->req;
 +			if (listener && listener->registrant != ctx)
@@ -4097,8 +4147,9 @@ index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10
 +
 +		if (wait_event_interruptible(supp->wq,
 +					     READ_ONCE(supp->pending) ||
++					     READ_ONCE(supp->epoch) != epoch ||
 +					     READ_ONCE(supp->recv_ctx) != ctx)) {
-+			return fpc_interrupt_receiver(supp, ctx);
++			return fpc_interrupt_receiver(supp, ctx, epoch);
 +		}
 +		if (READ_ONCE(supp->recv_ctx) != ctx)
 +			return -ENOTCONN;
@@ -4815,7 +4866,7 @@ index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10
 +MODULE_DESCRIPTION("Qualcomm QSEECOM TEE driver");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/soc/qcom/mdt_loader.c b/drivers/soc/qcom/mdt_loader.c
-index 0d55e9e0af3f0047e979b968643a41347befdbdb..7f47b5bc4176edf86ea294b3a25c70045a11efdd 100644
+index 0d55e9e..7f47b5b 100644
 --- a/drivers/soc/qcom/mdt_loader.c
 +++ b/drivers/soc/qcom/mdt_loader.c
 @@ -324,6 +324,102 @@ static bool qcom_mdt_bins_are_split(const struct firmware *fw)
@@ -4922,7 +4973,7 @@ index 0d55e9e0af3f0047e979b968643a41347befdbdb..7f47b5bc4176edf86ea294b3a25c7004
   * qcom_mdt_load_no_init() - load the firmware which header is loaded as fw
   * @dev:	device handle to associate resources with
 diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
-index 48e627079e978db7a83528ab5e1aae1b5e21976a..deba79b3231ab501dbe1814ecfc6afc4f8aadd2e 100644
+index 48e6270..deba79b 100644
 --- a/include/linux/firmware/qcom/qcom_scm.h
 +++ b/include/linux/firmware/qcom/qcom_scm.h
 @@ -6,6 +6,7 @@
@@ -5014,7 +5065,7 @@ index 48e627079e978db7a83528ab5e1aae1b5e21976a..deba79b3231ab501dbe1814ecfc6afc4
  
  int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 diff --git a/include/linux/soc/qcom/mdt_loader.h b/include/linux/soc/qcom/mdt_loader.h
-index 74886f772d46d0bf02d061421e269506e4165389..4c4b5d51651602358bfa6663dcc68fc414de033f 100644
+index 74886f7..4c4b5d5 100644
 --- a/include/linux/soc/qcom/mdt_loader.h
 +++ b/include/linux/soc/qcom/mdt_loader.h
 @@ -14,6 +14,9 @@ struct qcom_pas_context;
@@ -5046,7 +5097,7 @@ index 74886f772d46d0bf02d061421e269506e4165389..4c4b5d51651602358bfa6663dcc68fc4
  {
  	return -ENODEV;
 diff --git a/include/uapi/linux/tee.h b/include/uapi/linux/tee.h
-index 76815b0f4b66510d32a249cbb1686a17bab40eb7..4ff92d58c94808628fb3eb4f672190256edcb0e7 100644
+index 76815b0..4ff92d5 100644
 --- a/include/uapi/linux/tee.h
 +++ b/include/uapi/linux/tee.h
 @@ -60,6 +60,7 @@
