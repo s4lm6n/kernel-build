@@ -1573,7 +1573,7 @@ index 127365ab11fc24deec942deeb3c6840783a06df3..8779b03208a305436801962dec750bed
  
  	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749363baba52a91067535ea9f31322258f17..245c028a3e6e865042523126d1f537c7d8cd9171 100644
+index e246749363baba52a91067535ea9f31322258f17..54f9125659113a1b92086dee40c105e8e6badb2b 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -36,6 +36,7 @@
@@ -2338,7 +2338,54 @@ index e246749363baba52a91067535ea9f31322258f17..245c028a3e6e865042523126d1f537c7
  static void qcom_scm_qseecom_free(void *data)
  {
  	struct platform_device *qseecom_dev = data;
-@@ -2328,7 +2806,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+@@ -2284,6 +2762,30 @@ static void qcom_scm_qseecom_free(void *data)
+ 	platform_device_put(qseecom_dev);
+ }
+ 
++#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++static bool fpc_tee_diagnostic __ro_after_init;
++
++static int __init fpc_tee_diagnostic_setup(char *value)
++{
++	return kstrtobool(value, &fpc_tee_diagnostic) == 0;
++}
++__setup("beryllium_fpc_tee_diagnostic=", fpc_tee_diagnostic_setup);
++
++static int qcom_scm_fpc_register_diagnostic(struct qcom_scm *scm)
++{
++	const bool diagnostic = true;
++	struct platform_device *child;
++
++	child = platform_device_register_data(scm->dev, "qcom_qseecom_tee",
++					     PLATFORM_DEVID_NONE, &diagnostic,
++					     sizeof(diagnostic));
++	if (IS_ERR(child))
++		return PTR_ERR(child);
++
++	return devm_add_action_or_reset(scm->dev, qcom_scm_qseecom_free, child);
++}
++#endif
++
+ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+ {
+ 	struct platform_device *qseecom_dev;
+@@ -2301,6 +2803,15 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+ 	 * be safe as downstream sources indicate that the version query is
+ 	 * neither blocking nor reentrant.
+ 	 */
++#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++	if (fpc_tee_diagnostic && of_machine_is_compatible("xiaomi,beryllium")) {
++		ret = qcom_scm_fpc_register_diagnostic(scm);
++		if (ret)
++			dev_warn(scm->dev, "FPC TEE diagnostic registration failed: %d\n", ret);
++		return 0;
++	}
++#endif
++
+ 	ret = qcom_scm_qseecom_get_version(&version);
+ 	if (ret)
+ 		return 0;
+@@ -2328,7 +2839,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  		return ret;
  	}
  
@@ -2587,10 +2634,10 @@ index 629d6d5326b42bff091859876e9595aee8b331e0..ca8b9b6fb43c9815772b3d91c91c5b7a
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..54629ee575e031aad9b832b5f96f94ca912ecde1
+index 0000000000000000000000000000000000000000..e7986d703e4217781572bb4a6481b1ff55e39a9b
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,1733 @@
+@@ -0,0 +1,1772 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -2629,6 +2676,7 @@ index 0000000000000000000000000000000000000000..54629ee575e031aad9b832b5f96f94ca
 +#include <linux/list.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
++#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/sizes.h>
 +#include <linux/slab.h>
@@ -4223,6 +4271,34 @@ index 0000000000000000000000000000000000000000..54629ee575e031aad9b832b5f96f94ca
 +	.flags = TEE_DESC_PRIVILEGED,
 +};
 +
++static int qseecom_tee_diagnostic_open(struct tee_context *ctx)
++{
++	return -EOPNOTSUPP;
++}
++
++static void qseecom_tee_diagnostic_release(struct tee_context *ctx)
++{
++}
++
++static const struct tee_driver_ops qseecom_tee_diagnostic_ops = {
++	.get_version = qseecom_tee_get_version,
++	.open = qseecom_tee_diagnostic_open,
++	.release = qseecom_tee_diagnostic_release,
++};
++
++static const struct tee_desc qseecom_tee_diagnostic_client = {
++	.name = "qseecom-diag-client",
++	.ops = &qseecom_tee_diagnostic_ops,
++	.owner = THIS_MODULE,
++};
++
++static const struct tee_desc qseecom_tee_diagnostic_supp = {
++	.name = "qseecom-diag-supp",
++	.ops = &qseecom_tee_diagnostic_ops,
++	.owner = THIS_MODULE,
++	.flags = TEE_DESC_PRIVILEGED,
++};
++
 +static int qseecom_tee_probe(struct platform_device *pdev)
 +{
 +	struct qcom_tzmem_pool_config pool_config = {
@@ -4232,14 +4308,20 @@ index 0000000000000000000000000000000000000000..54629ee575e031aad9b832b5f96f94ca
 +		.max_size = QSEECOM_TEE_POOL_MAX,
 +	};
 +	struct device *dev = &pdev->dev;
++	const bool *mode = dev_get_platdata(dev);
++	bool diagnostic = mode && *mode;
 +	struct qseecom_tee *qtee;
 +	int ret;
 +
-+	if (!qcom_scm_fpc_transport_allowed())
-+		return -ENODEV;
-+
-+	if (!fpc_watcher_ready || fpc_route_claim(&fpc_transport, ROUTE_TEE))
-+		return -EBUSY;
++	if (diagnostic) {
++		if (!of_machine_is_compatible("xiaomi,beryllium"))
++			return -ENODEV;
++	} else {
++		if (!qcom_scm_fpc_transport_allowed())
++			return -ENODEV;
++		if (!fpc_watcher_ready || fpc_route_claim(&fpc_transport, ROUTE_TEE))
++			return -EBUSY;
++	}
 +
 +	qtee = devm_kzalloc(dev, sizeof(*qtee), GFP_KERNEL);
 +	if (!qtee)
@@ -4252,17 +4334,20 @@ index 0000000000000000000000000000000000000000..54629ee575e031aad9b832b5f96f94ca
 +
 +	init_waitqueue_head(&qtee->supp.wq);
 +
-+	qtee->mempool = devm_qcom_tzmem_pool_new(dev, &pool_config);
-+	if (IS_ERR(qtee->mempool))
-+		return dev_err_probe(dev, PTR_ERR(qtee->mempool),
-+				     "failed to create TZ memory pool\n");
++	if (!diagnostic) {
++		qtee->mempool = devm_qcom_tzmem_pool_new(dev, &pool_config);
++		if (IS_ERR(qtee->mempool))
++			return dev_err_probe(dev, PTR_ERR(qtee->mempool),
++					     "failed to create TZ memory pool\n");
++	}
 +
 +	qtee->pool = qseecom_tee_pool_new();
 +	if (IS_ERR(qtee->pool))
 +		return dev_err_probe(dev, PTR_ERR(qtee->pool),
 +				     "failed to create shared memory pool\n");
 +
-+	qtee->teedev = tee_device_alloc(&qseecom_tee_desc, dev, qtee->pool,
++	qtee->teedev = tee_device_alloc(diagnostic ? &qseecom_tee_diagnostic_client :
++					&qseecom_tee_desc, dev, qtee->pool,
 +					qtee);
 +	if (IS_ERR(qtee->teedev)) {
 +		ret = dev_err_probe(dev, PTR_ERR(qtee->teedev),
@@ -4270,7 +4355,8 @@ index 0000000000000000000000000000000000000000..54629ee575e031aad9b832b5f96f94ca
 +		goto err_free_pool;
 +	}
 +
-+	qtee->supp_teedev = tee_device_alloc(&qseecom_tee_supp_desc, dev,
++	qtee->supp_teedev = tee_device_alloc(diagnostic ? &qseecom_tee_diagnostic_supp :
++					     &qseecom_tee_supp_desc, dev,
 +					     qtee->pool, qtee);
 +	if (IS_ERR(qtee->supp_teedev)) {
 +		ret = dev_err_probe(dev, PTR_ERR(qtee->supp_teedev),
