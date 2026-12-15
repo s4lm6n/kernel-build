@@ -2878,10 +2878,10 @@ index 629d6d5326b42bff091859876e9595aee8b331e0..ca8b9b6fb43c9815772b3d91c91c5b7a
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..381887aa7d7b1ceecfe1cfbf1f725b9a1a070c9c
+index 0000000000000000000000000000000000000000..110ca68ffb715904dd9e85f2cccb7a10b399144e
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,1845 @@
+@@ -0,0 +1,1932 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -3921,6 +3921,97 @@ index 0000000000000000000000000000000000000000..381887aa7d7b1ceecfe1cfbf1f725b9a
 +	return 0;
 +}
 +
++static void fpc_detach_receiver(struct qseecom_tee_supp *supp,
++				struct tee_context *ctx);
++
++static int fpc_interrupt_receiver(struct qseecom_tee_supp *supp,
++				  struct tee_context *ctx)
++{
++	scoped_guard(mutex, &supp->mutex) {
++		/* A request may have arrived after the interrupted wait. */
++		fpc_detach_receiver(supp, ctx);
++	}
++	wake_up_all(&supp->wq);
++	return -ERESTARTSYS;
++}
++
++#ifndef MODULE
++/* Private boot fixtures. Never register a device or call secure firmware. */
++struct fpc62_observer {
++	wait_queue_entry_t entry;
++	struct qseecom_tee_supp *supp;
++	unsigned int calls;
++	bool failed;
++};
++
++static int __init fpc62_wake(wait_queue_entry_t *entry, unsigned int mode,
++			     int flags, void *key)
++{
++	struct fpc62_observer *obs = container_of(entry, struct fpc62_observer, entry);
++	struct qseecom_tee_supp *s = obs->supp;
++
++	obs->calls++;
++	obs->failed = s->answered && !s->pending && !s->recv_ctx &&
++		      s->status == QSEECOM_LISTENER_FAILURE;
++	return 1;
++}
++
++enum fpc62_case { FPC62_POSTED, FPC62_IDLE, FPC62_ANSWERED, FPC62_REPLACED };
++
++static bool __init fpc62_test(enum fpc62_case which)
++{
++	struct tee_context owner = {}, replacement = {};
++	struct qseecom_tee_listener listener = {};
++	struct qseecom_tee_supp s = {
++		.recv_ctx = which == FPC62_REPLACED ? &replacement : &owner,
++		.req = which == FPC62_IDLE ? NULL : &listener,
++		.pending = which == FPC62_POSTED || which == FPC62_REPLACED,
++		.answered = which == FPC62_ANSWERED,
++		.status = which == FPC62_ANSWERED ? QSEECOM_LISTENER_SUCCESS :
++			  QSEECOM_LISTENER_FAILURE,
++	};
++	struct fpc62_observer obs = { .supp = &s };
++	int rc;
++
++	mutex_init(&s.mutex);
++	init_waitqueue_head(&s.wq);
++	init_waitqueue_func_entry(&obs.entry, fpc62_wake);
++	add_wait_queue(&s.wq, &obs.entry);
++	rc = fpc_interrupt_receiver(&s, &owner);
++	remove_wait_queue(&s.wq, &obs.entry);
++	mutex_destroy(&s.mutex);
++
++	if (rc != -ERESTARTSYS || obs.calls != 1 ||
++	    s.req != (which == FPC62_IDLE ? NULL : &listener) ||
++	    s.recv_ctx != (which == FPC62_REPLACED ? &replacement : NULL))
++		return false;
++	if (which == FPC62_POSTED)
++		return obs.failed && s.answered && !s.pending &&
++		       s.status == QSEECOM_LISTENER_FAILURE;
++	return s.pending == (which == FPC62_REPLACED) &&
++	       s.answered == (which == FPC62_ANSWERED) &&
++	       s.status == (which == FPC62_ANSWERED ? QSEECOM_LISTENER_SUCCESS :
++			    QSEECOM_LISTENER_FAILURE);
++}
++
++static int __init fpc62_boot_test(void)
++{
++	int i;
++
++	if (!of_machine_is_compatible("xiaomi,beryllium"))
++		return 0;
++	for (i = FPC62_POSTED; i <= FPC62_REPLACED; i++) {
++		if (!fpc62_test(i)) {
++			pr_err("fpc62: receiver selftest FAIL case=%d\n", i);
++			return 0;
++		}
++	}
++	pr_info("fpc62: receiver selftest PASS 4/4\n");
++	return 0;
++}
++late_initcall(fpc62_boot_test);
++#endif
++
 +static int qseecom_tee_supp_recv(struct tee_context *ctx, u32 *func,
 +				 u32 *num_params, struct tee_param *param)
 +{
@@ -4007,11 +4098,7 @@ index 0000000000000000000000000000000000000000..381887aa7d7b1ceecfe1cfbf1f725b9a
 +		if (wait_event_interruptible(supp->wq,
 +					     READ_ONCE(supp->pending) ||
 +					     READ_ONCE(supp->recv_ctx) != ctx)) {
-+			scoped_guard(mutex, &supp->mutex) {
-+				if (supp->recv_ctx == ctx)
-+					WRITE_ONCE(supp->recv_ctx, NULL);
-+			}
-+			return -ERESTARTSYS;
++			return fpc_interrupt_receiver(supp, ctx);
 +		}
 +		if (READ_ONCE(supp->recv_ctx) != ctx)
 +			return -ENOTCONN;
