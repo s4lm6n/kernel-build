@@ -1761,7 +1761,7 @@ index 127365a..8779b03 100644
  
  	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749..fa5f711 100644
+index e246749..c221b49 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -36,6 +36,7 @@
@@ -1931,7 +1931,7 @@ index e246749..fa5f711 100644
  		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
 -		return status;
 -	}
--
+ 
 -	/*
 -	 * TODO: Handle incomplete and blocked calls:
 -	 *
@@ -1942,7 +1942,7 @@ index e246749..fa5f711 100644
 -	 */
 -	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
 -	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
- 
+-
 -	return 0;
 +unlock:
 +	mutex_unlock(&qcom_scm_qseecom_call_lock);
@@ -2586,7 +2586,7 @@ index e246749..fa5f711 100644
  static void qcom_scm_qseecom_free(void *data)
  {
  	struct platform_device *qseecom_dev = data;
-@@ -2284,6 +2822,30 @@ static void qcom_scm_qseecom_free(void *data)
+@@ -2284,6 +2822,49 @@ static void qcom_scm_qseecom_free(void *data)
  	platform_device_put(qseecom_dev);
  }
  
@@ -2599,14 +2599,33 @@ index e246749..fa5f711 100644
 +}
 +__setup("beryllium_fpc_tee_diagnostic=", fpc_tee_diagnostic_setup);
 +
-+static int qcom_scm_fpc_register_diagnostic(struct qcom_scm *scm)
++static bool fpc_tee_contexts __ro_after_init;
++
++static int __init fpc_tee_contexts_setup(char *value)
 +{
-+	const bool diagnostic = true;
++	fpc_tee_contexts = !strcmp(value, "1");
++	return 1;
++}
++__setup("beryllium_fpc_tee_contexts=", fpc_tee_contexts_setup);
++
++static bool fpc_context_board(u32 version)
++{
++	return !fpc_presence_requested && !fpc_tee_diagnostic &&
++	       of_machine_is_compatible("xiaomi,beryllium") &&
++	       of_machine_is_compatible("xiaomi,beryllium-ebbg") &&
++	       of_machine_is_compatible("qcom,sdm845") &&
++	       version == 0x1400000 &&
++	       !of_machine_device_match(qcom_scm_qseecom_allowlist);
++}
++
++/* Private child mode 1 denies open, mode 2 provides contexts only. */
++static int qcom_scm_fpc_register_private(struct qcom_scm *scm, u8 mode)
++{
 +	struct platform_device *child;
 +
 +	child = platform_device_register_data(scm->dev, "qcom_qseecom_tee",
-+					     PLATFORM_DEVID_NONE, &diagnostic,
-+					     sizeof(diagnostic));
++					     PLATFORM_DEVID_NONE, &mode,
++					     sizeof(mode));
 +	if (IS_ERR(child))
 +		return PTR_ERR(child);
 +
@@ -2617,14 +2636,19 @@ index e246749..fa5f711 100644
  static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  {
  	struct platform_device *qseecom_dev;
-@@ -2301,12 +2863,35 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+@@ -2301,12 +2882,46 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  	 * be safe as downstream sources indicate that the version query is
  	 * neither blocking nor reentrant.
  	 */
 +#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
 +	WRITE_ONCE(fpc_presence_validated, false);
++	if (fpc_tee_contexts && (fpc_presence_requested || fpc_tee_diagnostic) &&
++	    of_machine_is_compatible("xiaomi,beryllium")) {
++		dev_warn(scm->dev, "FPC conflicting boot modes, skipping\n");
++		return 0;
++	}
 +	if (fpc_tee_diagnostic && of_machine_is_compatible("xiaomi,beryllium")) {
-+		ret = qcom_scm_fpc_register_diagnostic(scm);
++		ret = qcom_scm_fpc_register_private(scm, 1);
 +		if (ret)
 +			dev_warn(scm->dev, "FPC TEE diagnostic registration failed: %d\n", ret);
 +		return 0;
@@ -2638,6 +2662,12 @@ index e246749..fa5f711 100644
  	dev_info(scm->dev, "qseecom: found qseecom with version 0x%x\n", version);
  
 +#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++	if (fpc_tee_contexts && fpc_context_board(version)) {
++		ret = qcom_scm_fpc_register_private(scm, 2);
++		if (ret)
++			dev_warn(scm->dev, "FPC context registration failed: %d\n", ret);
++		return 0;
++	}
 +	/* No platform child, automatic START or change to the generic allowlist. */
 +	if (fpc_presence_requested &&
 +	    of_machine_is_compatible("xiaomi,beryllium") &&
@@ -2653,7 +2683,7 @@ index e246749..fa5f711 100644
  	if (!of_machine_device_match(qcom_scm_qseecom_allowlist)) {
  		dev_info(scm->dev, "qseecom: untested machine, skipping\n");
  		return 0;
-@@ -2328,7 +2913,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+@@ -2328,7 +2943,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  		return ret;
  	}
  
@@ -2902,10 +2932,10 @@ index 629d6d5..ca8b9b6 100644
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000..0adb933
+index 0000000..a649e1d
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,1959 @@
+@@ -0,0 +1,2001 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -4754,6 +4784,33 @@ index 0000000..0adb933
 +	.flags = TEE_DESC_PRIVILEGED,
 +};
 +
++/* Real context lifetimes without session, command or listener dispatch. */
++static const struct tee_driver_ops fpc_context_client_ops = {
++	.get_version = qseecom_tee_get_version,
++	.open = qseecom_tee_open,
++	.release = qseecom_tee_release,
++};
++
++static const struct tee_driver_ops fpc_context_supp_ops = {
++	.get_version = qseecom_tee_get_version,
++	.open = qseecom_tee_supp_open,
++	.close_context = qseecom_tee_supp_close_context,
++	.release = qseecom_tee_supp_release,
++};
++
++static const struct tee_desc fpc_context_client = {
++	.name = "fpc-context-client",
++	.ops = &fpc_context_client_ops,
++	.owner = THIS_MODULE,
++};
++
++static const struct tee_desc fpc_context_supp = {
++	.name = "fpc-context-supp",
++	.ops = &fpc_context_supp_ops,
++	.owner = THIS_MODULE,
++	.flags = TEE_DESC_PRIVILEGED,
++};
++
 +static int qseecom_tee_probe(struct platform_device *pdev)
 +{
 +	struct qcom_tzmem_pool_config pool_config = {
@@ -4763,12 +4820,29 @@ index 0000000..0adb933
 +		.max_size = QSEECOM_TEE_POOL_MAX,
 +	};
 +	struct device *dev = &pdev->dev;
-+	const bool *mode = dev_get_platdata(dev);
-+	bool diagnostic = mode && *mode;
++	const u8 *mode = dev_get_platdata(dev);
++	const struct tee_desc *client = &qseecom_tee_desc;
++	const struct tee_desc *supp = &qseecom_tee_supp_desc;
++	bool diagnostic = mode && *mode == 1;
++	bool contexts = mode && *mode == 2;
 +	struct qseecom_tee *qtee;
 +	int ret;
 +
-+	if (diagnostic) {
++	if (mode && !diagnostic && !contexts)
++		return -EINVAL;
++	if (contexts) {
++		if (!of_machine_is_compatible("xiaomi,beryllium") ||
++		    !of_machine_is_compatible("xiaomi,beryllium-ebbg") ||
++		    !of_machine_is_compatible("qcom,sdm845") ||
++		    qcom_scm_fpc_trial() || qcom_scm_fpc_transport_allowed())
++			return -ENODEV;
++		if (!fpc_watcher_ready || fpc_route_claim(&fpc_transport, ROUTE_TEE))
++			return -EBUSY;
++		client = &fpc_context_client;
++		supp = &fpc_context_supp;
++	} else if (diagnostic) {
++		client = &qseecom_tee_diagnostic_client;
++		supp = &qseecom_tee_diagnostic_supp;
 +		if (!of_machine_is_compatible("xiaomi,beryllium"))
 +			return -ENODEV;
 +	} else {
@@ -4789,7 +4863,7 @@ index 0000000..0adb933
 +
 +	init_waitqueue_head(&qtee->supp.wq);
 +
-+	if (!diagnostic) {
++	if (!diagnostic && !contexts) {
 +		qtee->mempool = devm_qcom_tzmem_pool_new(dev, &pool_config);
 +		if (IS_ERR(qtee->mempool))
 +			return dev_err_probe(dev, PTR_ERR(qtee->mempool),
@@ -4801,18 +4875,14 @@ index 0000000..0adb933
 +		return dev_err_probe(dev, PTR_ERR(qtee->pool),
 +				     "failed to create shared memory pool\n");
 +
-+	qtee->teedev = tee_device_alloc(diagnostic ? &qseecom_tee_diagnostic_client :
-+					&qseecom_tee_desc, dev, qtee->pool,
-+					qtee);
++	qtee->teedev = tee_device_alloc(client, dev, qtee->pool, qtee);
 +	if (IS_ERR(qtee->teedev)) {
 +		ret = dev_err_probe(dev, PTR_ERR(qtee->teedev),
 +				    "failed to allocate TEE device\n");
 +		goto err_free_pool;
 +	}
 +
-+	qtee->supp_teedev = tee_device_alloc(diagnostic ? &qseecom_tee_diagnostic_supp :
-+					     &qseecom_tee_supp_desc, dev,
-+					     qtee->pool, qtee);
++	qtee->supp_teedev = tee_device_alloc(supp, dev, qtee->pool, qtee);
 +	if (IS_ERR(qtee->supp_teedev)) {
 +		ret = dev_err_probe(dev, PTR_ERR(qtee->supp_teedev),
 +				    "failed to allocate supplicant device\n");
@@ -4828,6 +4898,8 @@ index 0000000..0adb933
 +		goto err_unreg_supp_teedev;
 +
 +	platform_set_drvdata(pdev, qtee);
++	if (contexts)
++		dev_info(dev, "fpc80: client and supplicant contexts only\n");
 +
 +	return 0;
 +
