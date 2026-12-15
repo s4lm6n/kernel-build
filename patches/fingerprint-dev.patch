@@ -263,10 +263,10 @@ index 0000000000000000000000000000000000000000..3cd821f503aaa7547cee667c86318ea5
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..d813b26183998c7aaa67117f3ed34a0c20061c31
+index 0000000000000000000000000000000000000000..e5f1be4dab9992b4c59b5915e918894f9dfbefa1
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,24 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef QCOM_BERYLLIUM_FPC_BACKEND_H
 +#define QCOM_BERYLLIUM_FPC_BACKEND_H
@@ -286,6 +286,8 @@ index 0000000000000000000000000000000000000000..d813b26183998c7aaa67117f3ed34a0c
 +bool fpc_tee_connected(const struct fpc_tee_lease *lease);
 +int qcom_scm_fpc_load_owned(void *img, size_t mdt_len, size_t img_len,
 +			    u32 *app_id, u32 *generation);
++int qcom_scm_fpc_send_owned(u32 app_id, u32 generation, void *req, size_t req_size,
++			    void *rsp, size_t rsp_size);
 +int qcom_scm_fpc_stop_owned(u32 app_id, u32 generation);
 +int qcom_scm_fpc_preflight(void);
 +#endif
@@ -455,10 +457,10 @@ index 0000000000000000000000000000000000000000..7473cec4b57b7ac0e51e34ee06f73219
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_test.c b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..81c171c051c9c47cc1675aaf6441bd8e3ec465b0
+index 0000000000000000000000000000000000000000..2851e6f1df3d9116ab4f5b21bca279c156b4b6f4
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
-@@ -0,0 +1,1090 @@
+@@ -0,0 +1,1094 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Poco F1 fingerprint electrical-control test driver.
@@ -1123,7 +1125,11 @@ index 0000000000000000000000000000000000000000..81c171c051c9c47cc1675aaf6441bd8e
 +	req[0] = cpu_to_le32(SZ_4K);
 +	req[1] = cpu_to_le32(lower_32_bits(phys));
 +	rsp[0] = cpu_to_le32(U32_MAX);
++#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++	ret = qcom_scm_fpc_send_owned(f->tee_lease.id, f->tee_lease.gen, req, 64, rsp, 64);
++#else
 +	ret = qcom_scm_qseecom_app_send(f->lifecycle.id, req, 64, rsp, 64);
++#endif
 +	if (ret)
 +		goto uncertain;
 +	reply->transport_status = (s32)le32_to_cpu(rsp[0]);
@@ -1567,7 +1573,7 @@ index 127365ab11fc24deec942deeb3c6840783a06df3..8779b03208a305436801962dec750bed
  
  	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30db3ec203 100644
+index e246749363baba52a91067535ea9f31322258f17..245c028a3e6e865042523126d1f537c7d8cd9171 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -36,6 +36,7 @@
@@ -1624,11 +1630,12 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  				   struct qcom_scm_qseecom_resp *res)
  {
-@@ -2031,52 +2011,65 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+@@ -2031,52 +2011,75 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  	return 0;
  }
  
 +static int qsee_local_slot(u32 id);
++static u32 qsee_slot_gen[];
 +static int qsee_local_continue(struct qcom_scm_qseecom_resp *res);
 +
  /**
@@ -1638,6 +1645,7 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
 - * @res:  SCM call response (output).
 + * @res: SCM call response (output).
 + * @app_transaction: True for application requests, not version queries.
++ * @generation: Local FPC generation, or zero for an ordinary call.
 + * @uncertain: Optional output, true only if this submitted call is uncertain.
   *
 - * Performs the QSEECOM SCM call described by @desc, returning the response in
@@ -1652,9 +1660,11 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 -				 struct qcom_scm_qseecom_resp *res)
 +				 struct qcom_scm_qseecom_resp *res,
-+				 bool app_transaction, bool *uncertain)
++				 bool app_transaction, u32 generation,
++				 bool *uncertain)
  {
- 	int status;
+-	int status;
++	int status, slot = -1;
  
 -	/*
 -	 * Note: Multiple QSEECOM SCM calls should not be executed same time,
@@ -1670,12 +1680,19 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
 +		goto unlock;
 +	}
 +
++	/* Validate local ownership and submit under the same mutex. */
++	if (app_transaction && qcom_scm_is_qseecom_app_send(desc) &&
++	    desc->args[0] && desc->args[0] <= U32_MAX)
++		slot = qsee_local_slot(desc->args[0]);
++
++	if (generation ? slot < 0 || qsee_slot_gen[slot] != generation : slot >= 0) {
++		status = generation ? -ESTALE : -EPERM;
++		goto unlock;
++	}
++
  	status = __qcom_scm_qseecom_call(desc, res);
 -	mutex_unlock(&qcom_scm_qseecom_call_lock);
-+
-+	if (!status && app_transaction && qcom_scm_is_qseecom_app_send(desc) &&
-+	    desc->args[0] && desc->args[0] <= U32_MAX &&
-+	    qsee_local_slot(desc->args[0]) >= 0)
++	if (!status && slot >= 0)
 +		status = qsee_local_continue(res);
 +
 +	/* Version responses are not application result codes. */
@@ -1699,7 +1716,7 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
 -		return status;
 -	}
--
+ 
 -	/*
 -	 * TODO: Handle incomplete and blocked calls:
 -	 *
@@ -1710,7 +1727,7 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
 -	 */
 -	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
 -	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
- 
+-
 -	return 0;
 +unlock:
 +	mutex_unlock(&qcom_scm_qseecom_call_lock);
@@ -1718,16 +1735,16 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  }
  
  /**
-@@ -2101,7 +2094,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+@@ -2101,7 +2104,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
  	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
  	desc.args[0] = feature;
  
 -	ret = qcom_scm_qseecom_call(&desc, &res);
-+	ret = qcom_scm_qseecom_call(&desc, &res, false, NULL);
++	ret = qcom_scm_qseecom_call(&desc, &res, false, 0, NULL);
  	if (ret)
  		return ret;
  
-@@ -2109,24 +2102,13 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+@@ -2109,24 +2112,13 @@ static int qcom_scm_qseecom_get_version(u32 *version)
  	return 0;
  }
  
@@ -1754,7 +1771,7 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  	int status;
  
  	if (app_name_len >= name_buf_size)
-@@ -2138,6 +2120,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2138,6 +2130,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	if (!name_buf)
  		return -ENOMEM;
  
@@ -1762,12 +1779,12 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  	memcpy(name_buf, app_name, app_name_len);
  
  	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
-@@ -2147,13 +2130,22 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2147,13 +2140,22 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	desc.args[0] = qcom_tzmem_to_phys(name_buf);
  	desc.args[1] = app_name_len;
  
 -	status = qcom_scm_qseecom_call(&desc, &res);
-+	status = qcom_scm_qseecom_call(&desc, &res, true, &uncertain);
++	status = qcom_scm_qseecom_call(&desc, &res, true, 0, &uncertain);
 +	/* Keep the submitted lookup allocation unavailable for reuse. */
 +	if (uncertain)
 +		qcom_tzmem_quarantine(name_buf);
@@ -1788,7 +1805,7 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  
  	if (res.result != QSEECOM_RESULT_SUCCESS)
  		return -EINVAL;
-@@ -2161,9 +2153,41 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2161,9 +2163,41 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	if (res.resp_type != QSEECOM_SCM_RES_APP_ID)
  		return -EINVAL;
  
@@ -1830,7 +1847,16 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
  
  /**
-@@ -2189,10 +2213,15 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2182,17 +2216,22 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
+  *
+  * Return: Zero on success, nonzero on failure.
+  */
+-int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+-			      void *rsp, size_t rsp_size)
++static int qsee_app_send(u32 app_id, u32 generation, void *req, size_t req_size,
++			 void *rsp, size_t rsp_size)
+ {
+ 	struct qcom_scm_qseecom_resp res = {};
  	struct qcom_scm_desc desc = {};
  	phys_addr_t req_phys;
  	phys_addr_t rsp_phys;
@@ -1848,12 +1874,12 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  
  	desc.owner = QSEECOM_TZ_OWNER_TZ_APPS;
  	desc.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER;
-@@ -2206,7 +2235,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2206,7 +2245,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	desc.args[3] = rsp_phys;
  	desc.args[4] = rsp_size;
  
 -	status = qcom_scm_qseecom_call(&desc, &res);
-+	status = qcom_scm_qseecom_call(&desc, &res, true, &uncertain);
++	status = qcom_scm_qseecom_call(&desc, &res, true, generation, &uncertain);
 +	/* The caller still owns both allocations until we return. */
 +	if (uncertain) {
 +		qcom_tzmem_quarantine(req);
@@ -1862,7 +1888,29 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  
  	if (status)
  		return status;
-@@ -2276,6 +2310,427 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
+@@ -2216,8 +2260,21 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 
+ 	return 0;
+ }
++int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
++			      void *rsp, size_t rsp_size)
++{
++	return qsee_app_send(app_id, 0, req, req_size, rsp, rsp_size);
++}
+ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
+ 
++int qcom_scm_fpc_send_owned(u32 app_id, u32 generation, void *req, size_t req_size,
++			    void *rsp, size_t rsp_size)
++{
++	if (!app_id || !generation)
++		return -EINVAL;
++	return qsee_app_send(app_id, generation, req, req_size, rsp, rsp_size);
++}
++
+ /*
+  * We do not yet support re-entrant calls via the qseecom interface. To prevent
+  + any potential issues with this, only allow validated machines for now.
+@@ -2276,6 +2333,427 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
  	{ }
  };
  
@@ -2290,7 +2338,7 @@ index e246749363baba52a91067535ea9f31322258f17..fb9396336b7f510ece6062ca9bcc0c30
  static void qcom_scm_qseecom_free(void *data)
  {
  	struct platform_device *qseecom_dev = data;
-@@ -2328,7 +2783,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+@@ -2328,7 +2806,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  		return ret;
  	}
  
