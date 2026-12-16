@@ -264,10 +264,10 @@ index 0000000..3cd821f
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
 new file mode 100644
-index 0000000..fdec8a5
+index 0000000..49578e7
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,37 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef QCOM_BERYLLIUM_FPC_BACKEND_H
 +#define QCOM_BERYLLIUM_FPC_BACKEND_H
@@ -292,6 +292,8 @@ index 0000000..fdec8a5
 +	struct tee_context *ctx;
 +	u32 id, gen;
 +};
++bool fpc_presence_via_tee(void);
++int fpc_run_tee_presence(void);
 +int fpc_tee_acquire(struct fpc_tee_lease *lease);
 +int fpc_tee_release(struct fpc_tee_lease *lease, u32 id);
 +bool fpc_tee_connected(const struct fpc_tee_lease *lease);
@@ -469,10 +471,10 @@ index 0000000..7473cec
 +#endif
 diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_test.c b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
 new file mode 100644
-index 0000000..ebd251d
+index 0000000..a99ae48
 --- /dev/null
 +++ b/drivers/firmware/qcom/qcom_beryllium_fpc_test.c
-@@ -0,0 +1,1270 @@
+@@ -0,0 +1,1295 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Poco F1 fingerprint electrical-control test driver.
@@ -1605,6 +1607,8 @@ index 0000000..ebd251d
 +	if (!fpc_presence_enabled())
 +		return -EOPNOTSUPP;
 +
++	if (fpc_presence_via_tee())
++		return -EOPNOTSUPP;
 +	ret = fpc_presence_once(f);
 +	if (ret)
 +		return ret;
@@ -1741,6 +1745,29 @@ index 0000000..ebd251d
 +};
 +module_platform_driver(fpc1020_driver);
 +
++#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
++int fpc_run_tee_presence(void)
++{
++	struct device *dev;
++	int ret = -EBUSY;
++
++	if (!fpc_presence_via_tee())
++		return -EOPNOTSUPP;
++	dev = bus_find_device_by_name(&platform_bus_type, NULL, "fingerprint-test");
++	if (!dev)
++		return -ENODEV;
++	if (device_trylock(dev)) {
++		if (dev->driver != &fpc1020_driver.driver || !dev_get_drvdata(dev))
++			ret = -ENODEV;
++		else
++			ret = fpc_presence_once(dev_get_drvdata(dev));
++		device_unlock(dev);
++	}
++	put_device(dev);
++	return ret;
++}
++#endif
++
 +MODULE_DESCRIPTION("Poco F1 fingerprint GPIO, IRQ and clock test driver");
 +MODULE_LICENSE("GPL v2");
 diff --git a/drivers/firmware/qcom/qcom_scm-smc.c b/drivers/firmware/qcom/qcom_scm-smc.c
@@ -1761,7 +1788,7 @@ index 127365a..8779b03 100644
  
  	if (ret)
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index e246749..c221b49 100644
+index e246749..e8d17b5 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -36,6 +36,7 @@
@@ -1808,7 +1835,7 @@ index e246749..c221b49 100644
  enum qcom_scm_qseecom_tz_cmd_info {
  	QSEECOM_TZ_CMD_INFO_VERSION		= 3,
  };
-@@ -2007,6 +1984,36 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
+@@ -2007,6 +1984,44 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
  /* Lock for QSEECOM SCM call executions */
  static DEFINE_MUTEX(qcom_scm_qseecom_call_lock);
  
@@ -1817,11 +1844,19 @@ index e246749..c221b49 100644
 +
 +#if IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
 +static bool fpc_presence_requested __ro_after_init;
++static bool fpc_presence_client_mode __ro_after_init;
++
++bool fpc_presence_via_tee(void)
++{
++	return fpc_presence_client_mode && qcom_scm_fpc_trial();
++}
++
 +static bool fpc_presence_validated;
 +
 +static int __init fpc_presence_setup(char *value)
 +{
-+	fpc_presence_requested = !strcmp(value, "1");
++	fpc_presence_client_mode = !strcmp(value, "tee");
++	fpc_presence_requested = fpc_presence_client_mode || !strcmp(value, "1");
 +	return 1;
 +}
 +__setup("beryllium_fpc_presence=", fpc_presence_setup);
@@ -1845,7 +1880,7 @@ index e246749..c221b49 100644
  static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  				   struct qcom_scm_qseecom_resp *res)
  {
-@@ -2031,52 +2038,75 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+@@ -2031,52 +2046,75 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  	return 0;
  }
  
@@ -1931,7 +1966,7 @@ index e246749..c221b49 100644
  		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
 -		return status;
 -	}
- 
+-
 -	/*
 -	 * TODO: Handle incomplete and blocked calls:
 -	 *
@@ -1942,7 +1977,7 @@ index e246749..c221b49 100644
 -	 */
 -	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
 -	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
--
+ 
 -	return 0;
 +unlock:
 +	mutex_unlock(&qcom_scm_qseecom_call_lock);
@@ -1950,7 +1985,7 @@ index e246749..c221b49 100644
  }
  
  /**
-@@ -2101,7 +2131,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+@@ -2101,7 +2139,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
  	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
  	desc.args[0] = feature;
  
@@ -1959,7 +1994,7 @@ index e246749..c221b49 100644
  	if (ret)
  		return ret;
  
-@@ -2109,24 +2139,17 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+@@ -2109,24 +2147,17 @@ static int qcom_scm_qseecom_get_version(u32 *version)
  	return 0;
  }
  
@@ -1990,7 +2025,7 @@ index e246749..c221b49 100644
  	int status;
  
  	if (app_name_len >= name_buf_size)
-@@ -2138,6 +2161,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2138,6 +2169,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	if (!name_buf)
  		return -ENOMEM;
  
@@ -1998,7 +2033,7 @@ index e246749..c221b49 100644
  	memcpy(name_buf, app_name, app_name_len);
  
  	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
-@@ -2147,13 +2171,31 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2147,13 +2179,31 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	desc.args[0] = qcom_tzmem_to_phys(name_buf);
  	desc.args[1] = app_name_len;
  
@@ -2033,7 +2068,7 @@ index e246749..c221b49 100644
  
  	if (res.result != QSEECOM_RESULT_SUCCESS)
  		return -EINVAL;
-@@ -2161,9 +2203,41 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2161,9 +2211,41 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	if (res.resp_type != QSEECOM_SCM_RES_APP_ID)
  		return -EINVAL;
  
@@ -2075,7 +2110,7 @@ index e246749..c221b49 100644
  EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
  
  /**
-@@ -2182,17 +2256,22 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
+@@ -2182,17 +2264,22 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
   *
   * Return: Zero on success, nonzero on failure.
   */
@@ -2102,7 +2137,7 @@ index e246749..c221b49 100644
  
  	desc.owner = QSEECOM_TZ_OWNER_TZ_APPS;
  	desc.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER;
-@@ -2206,7 +2285,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2206,7 +2293,12 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	desc.args[3] = rsp_phys;
  	desc.args[4] = rsp_size;
  
@@ -2116,7 +2151,7 @@ index e246749..c221b49 100644
  
  	if (status)
  		return status;
-@@ -2216,8 +2300,21 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2216,8 +2308,21 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  
  	return 0;
  }
@@ -2138,7 +2173,7 @@ index e246749..c221b49 100644
  /*
   * We do not yet support re-entrant calls via the qseecom interface. To prevent
   + any potential issues with this, only allow validated machines for now.
-@@ -2276,6 +2373,447 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
+@@ -2276,6 +2381,447 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
  	{ }
  };
  
@@ -2586,7 +2621,7 @@ index e246749..c221b49 100644
  static void qcom_scm_qseecom_free(void *data)
  {
  	struct platform_device *qseecom_dev = data;
-@@ -2284,6 +2822,49 @@ static void qcom_scm_qseecom_free(void *data)
+@@ -2284,6 +2830,49 @@ static void qcom_scm_qseecom_free(void *data)
  	platform_device_put(qseecom_dev);
  }
  
@@ -2636,7 +2671,7 @@ index e246749..c221b49 100644
  static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  {
  	struct platform_device *qseecom_dev;
-@@ -2301,12 +2882,46 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+@@ -2301,12 +2890,54 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  	 * be safe as downstream sources indicate that the version query is
  	 * neither blocking nor reentrant.
  	 */
@@ -2676,6 +2711,14 @@ index e246749..c221b49 100644
 +	    version == 0x1400000 &&
 +	    !of_machine_device_match(qcom_scm_qseecom_allowlist)) {
 +		WRITE_ONCE(fpc_presence_validated, true);
++		if (fpc_presence_client_mode) {
++			ret = qcom_scm_fpc_register_private(scm, 3);
++			if (ret) {
++				WRITE_ONCE(fpc_presence_validated, false);
++				dev_warn(scm->dev, "FPC presence child failed: %d\n", ret);
++			}
++			return 0;
++		}
 +		dev_info(scm->dev, "FPC presence trial enabled, awaiting manual request\n");
 +		return 0;
 +	}
@@ -2683,7 +2726,7 @@ index e246749..c221b49 100644
  	if (!of_machine_device_match(qcom_scm_qseecom_allowlist)) {
  		dev_info(scm->dev, "qseecom: untested machine, skipping\n");
  		return 0;
-@@ -2328,7 +2943,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+@@ -2328,7 +2959,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  		return ret;
  	}
  
@@ -2932,10 +2975,10 @@ index 629d6d5..ca8b9b6 100644
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000..9faa9c3
+index 0000000..66bbba7
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,2179 @@
+@@ -0,0 +1,2277 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -4989,6 +5032,93 @@ index 0000000..9faa9c3
 +	.flags = TEE_DESC_PRIVILEGED,
 +};
 +
++/* A session reserves no hardware. Only a parameterless manual invoke can
++ * request the existing one-shot trial. Never accept caller firmware data.
++ */
++#define FPC_PRESENCE_ONCE 0x46504350U
++
++static int fpc_presence_open(struct tee_context *ctx,
++			     struct tee_ioctl_open_session_arg *arg,
++			     struct tee_param *param)
++{
++	struct qseecom_tee_context *c = ctx->data;
++	char name[QSEECOM_TEE_MAX_APP_NAME];
++	int ret;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (!qseecom_tee_uuid_is_null(arg->uuid) || arg->num_params != 1)
++		return -EINVAL;
++	ret = qseecom_tee_get_app_name(param, name, sizeof(name));
++	if (ret)
++		return ret;
++	guard(mutex)(&c->mutex);
++	if (c->observer || c->consumed)
++		return -EBUSY;
++	if (strcmp(fpc_trial_state(), "armed"))
++		return -EALREADY;
++	c->observer = 1;
++	arg->session = 1;
++	arg->ret = 0;
++	arg->ret_origin = 0;
++	return 0;
++}
++
++static int fpc_presence_invoke(struct tee_context *ctx,
++			       struct tee_ioctl_invoke_arg *arg, struct tee_param *p)
++{
++	struct qseecom_tee_context *c = ctx->data;
++	int ret;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (arg->func != FPC_PRESENCE_ONCE || arg->num_params || arg->cancel_id)
++		return -EINVAL;
++	if (!mutex_trylock(&c->mutex))
++		return -EBUSY;
++	if (!c->observer || c->observer != arg->session)
++		ret = -ESTALE;
++	else if (c->consumed || strcmp(fpc_trial_state(), "armed"))
++		ret = -EALREADY;
++	else {
++		c->consumed = true;
++		ret = fpc_run_tee_presence();
++		if (!ret) {
++			arg->ret = 0;
++			arg->ret_origin = 0;
++		}
++	}
++	mutex_unlock(&c->mutex);
++	return ret;
++}
++
++static int fpc_presence_close(struct tee_context *ctx, u32 session)
++{
++	struct qseecom_tee_context *c = ctx->data;
++
++	guard(mutex)(&c->mutex);
++	if (!session || c->observer != session)
++		return -ESTALE;
++	c->observer = 0;
++	c->consumed = true;
++	return 0;
++}
++
++static const struct tee_driver_ops fpc_presence_ops = {
++	.get_version = qseecom_tee_get_version,
++	.open = qseecom_tee_open,
++	.release = qseecom_tee_release,
++	.open_session = fpc_presence_open,
++	.invoke_func = fpc_presence_invoke,
++	.close_session = fpc_presence_close,
++};
++
++static const struct tee_desc fpc_presence_client = {
++	.name = "qseecom-fpc-presence",
++	.ops = &fpc_presence_ops,
++	.owner = THIS_MODULE,
++};
++
 +static int qseecom_tee_probe(struct platform_device *pdev)
 +{
 +	struct qcom_tzmem_pool_config pool_config = {
@@ -5003,12 +5133,21 @@ index 0000000..9faa9c3
 +	const struct tee_desc *supp = &qseecom_tee_supp_desc;
 +	bool diagnostic = mode && *mode == 1;
 +	bool contexts = mode && *mode == 2;
++	bool presence = mode && *mode == 3;
 +	struct qseecom_tee *qtee;
 +	int ret;
 +
-+	if (mode && !diagnostic && !contexts)
++	if (mode && !diagnostic && !contexts && !presence)
 +		return -EINVAL;
-+	if (contexts) {
++	if (presence) {
++		if (!fpc_presence_via_tee() || !fpc_watcher_ready ||
++		    qcom_scm_fpc_transport_allowed())
++			return -ENODEV;
++		if (fpc_route_claim(&fpc_transport, ROUTE_TEE))
++			return -EBUSY;
++		client = &fpc_presence_client;
++		supp = &qseecom_tee_diagnostic_supp;
++	} else if (contexts) {
 +		if (!of_machine_is_compatible("xiaomi,beryllium") ||
 +		    !of_machine_is_compatible("xiaomi,beryllium-ebbg") ||
 +		    !of_machine_is_compatible("qcom,sdm845") ||
@@ -5041,7 +5180,7 @@ index 0000000..9faa9c3
 +
 +	init_waitqueue_head(&qtee->supp.wq);
 +
-+	if (!diagnostic && !contexts) {
++	if (!diagnostic && !contexts && !presence) {
 +		qtee->mempool = devm_qcom_tzmem_pool_new(dev, &pool_config);
 +		if (IS_ERR(qtee->mempool))
 +			return dev_err_probe(dev, PTR_ERR(qtee->mempool),
@@ -5076,6 +5215,8 @@ index 0000000..9faa9c3
 +		goto err_unreg_supp_teedev;
 +
 +	platform_set_drvdata(pdev, qtee);
++	if (presence)
++		dev_info(dev, "FPC one-shot TEE presence ready\n");
 +	if (contexts)
 +		dev_info(dev, "fpc97: isolated callback observer ready\n");
 +
