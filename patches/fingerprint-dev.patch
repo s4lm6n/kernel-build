@@ -2932,10 +2932,10 @@ index 629d6d5..ca8b9b6 100644
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000..0142c14
+index 0000000..9faa9c3
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,2103 @@
+@@ -0,0 +1,2179 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -3041,6 +3041,7 @@ index 0000000..0142c14
 + * what lets this be a single slot rather than a queue.
 + */
 +struct qseecom_tee_supp {
++	u32 observed_gen;
 +	struct mutex mutex;
 +	wait_queue_head_t wq;
 +	struct qseecom_tee_listener *req;
@@ -3136,6 +3137,8 @@ index 0000000..0142c14
 + *             listeners withdrawn, so the teardown cannot run twice.
 + */
 +struct qseecom_tee_context {
++	u32 observer;
++	bool consumed;
 +	struct qseecom_tee_listener fixture;
 +	struct qseecom_tee *qtee;
 +	struct mutex mutex;
@@ -4796,7 +4799,80 @@ index 0000000..0142c14
 +};
 +
 +/* Context mode never dispatches commands or listeners to firmware. */
++/* Local callback observation only. No app selection, payload or firmware I/O.
++ * A generation is claimed once even if the client closes without reading.
++ * Context destruction frees only its scalar ticket, never a peer pointer.
++ */
++#define FPC97_OBSERVE 0x4650434fU
++
++static int fpc97_open(struct tee_context *ctx,
++		      struct tee_ioctl_open_session_arg *arg, struct tee_param *p)
++{
++	struct qseecom_tee_context *c = ctx->data;
++	struct qseecom_tee_supp *s = &c->qtee->supp;
++
++	if (!qseecom_tee_uuid_is_null(arg->uuid) || arg->num_params != 1 ||
++	    p[0].attr != TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT ||
++	    p[0].u.value.a != FPC97_OBSERVE || p[0].u.value.b || p[0].u.value.c)
++		return -EINVAL;
++
++	guard(mutex)(&s->mutex);
++	if (c->observer)
++		return -EBUSY;
++	if (!s->recv_ctx || !s->req || !s->req_gen)
++		return -ENOTCONN;
++	if (s->observed_gen == s->req_gen || !s->pending || s->taken || s->answered)
++		return -EBUSY;
++	s->observed_gen = s->req_gen;
++	c->observer = s->req_gen;
++	c->consumed = false;
++	arg->session = c->observer;
++	arg->ret = 0;
++	arg->ret_origin = 0;
++	return 0;
++}
++
++static int fpc97_invoke(struct tee_context *ctx,
++			struct tee_ioctl_invoke_arg *arg, struct tee_param *p)
++{
++	struct qseecom_tee_context *c = ctx->data;
++	struct qseecom_tee_supp *s = &c->qtee->supp;
++
++	if (arg->func != FPC97_OBSERVE || arg->num_params)
++		return -EINVAL;
++	guard(mutex)(&s->mutex);
++	if (!c->observer || c->observer != arg->session ||
++	    c->observer != s->req_gen || !s->recv_ctx || !s->req)
++		return -ESTALE;
++	if (c->consumed)
++		return -EALREADY;
++	if (!s->taken || !s->answered)
++		return -EAGAIN;
++	c->consumed = true;
++	if (s->status != QSEECOM_LISTENER_SUCCESS)
++		return -EIO;
++	arg->ret = 0;
++	arg->ret_origin = 0;
++	return 0;
++}
++
++static int fpc97_close(struct tee_context *ctx, u32 session)
++{
++	struct qseecom_tee_context *c = ctx->data;
++	struct qseecom_tee_supp *s = &c->qtee->supp;
++
++	guard(mutex)(&s->mutex);
++	if (!session || c->observer != session)
++		return -ESTALE;
++	c->observer = 0;
++	c->consumed = false;
++	return 0;
++}
++
 +static const struct tee_driver_ops fpc_context_client_ops = {
++	.open_session = fpc97_open,
++	.invoke_func = fpc97_invoke,
++	.close_session = fpc97_close,
 +	.get_version = qseecom_tee_get_version,
 +	.open = qseecom_tee_open,
 +	.release = qseecom_tee_release,
@@ -5001,7 +5077,7 @@ index 0000000..0142c14
 +
 +	platform_set_drvdata(pdev, qtee);
 +	if (contexts)
-+		dev_info(dev, "fpc84: isolated local callback ready\n");
++		dev_info(dev, "fpc97: isolated callback observer ready\n");
 +
 +	return 0;
 +
