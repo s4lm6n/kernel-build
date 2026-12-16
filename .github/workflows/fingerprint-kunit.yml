@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Synthetic lifecycle KUnit
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fingerprint-kunit-arm64
+  cancel-in-progress: false
+jobs:
+  lifecycle:
+    if: github.repository == 's4lm6n/kernel-build' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      BASE: 66dd9d192e35c9450b75129c644557e88c1bffad
+      TESTS: ${{ github.workspace }}/tests/fingerprint-lifecycle
+      CCACHE_MAXSIZE: 512M
+      CCACHE_COMPILERCHECK: content
+      KBUILD_BUILD_USER: kunit
+      KBUILD_BUILD_HOST: arm64
+      KBUILD_BUILD_VERSION: '1'
+      GIT_TERMINAL_PROMPT: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: tests/fingerprint-lifecycle
+      - name: Prepare ephemeral runner
+        id: tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(nproc)" -ge 2
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')" -ge 8388608
+          {
+            echo "SRC=$RUNNER_TEMP/kunit-linux"
+            echo "OUT=$RUNNER_TEMP/kunit-out"
+            echo "CCACHE_DIR=$RUNNER_TEMP/kunit-ccache"
+            echo "CCACHE_BASEDIR=$RUNNER_TEMP"
+          } >> "$GITHUB_ENV"
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends build-essential bc bison flex ccache libelf-dev libssl-dev qemu-system-arm python3
+          command -v qemu-system-aarch64 >/dev/null
+          fingerprint=$( { gcc -v 2>&1; ld --version; ccache --version; } | sha256sum | cut -d' ' -f1)
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Restore scoped compiler cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+        with:
+          path: ${{ runner.temp }}/kunit-ccache
+          key: kunit-arm64-v1-${{ env.BASE }}-${{ steps.tools.outputs.id }}-${{ hashFiles('tests/fingerprint-lifecycle/kunitconfig', 'tests/fingerprint-lifecycle/Makefile') }}-${{ hashFiles('tests/fingerprint-lifecycle/*.c', 'tests/fingerprint-lifecycle/*.h', 'tests/fingerprint-lifecycle/Makefile', 'tests/fingerprint-lifecycle/kunitconfig') }}
+          restore-keys: |
+            kunit-arm64-v1-${{ env.BASE }}-${{ steps.tools.outputs.id }}-${{ hashFiles('tests/fingerprint-lifecycle/kunitconfig', 'tests/fingerprint-lifecycle/Makefile') }}-
+      - name: Stage verified source and synthetic objects
+        run: |
+          set -euo pipefail
+          mkdir "$SRC" "$OUT"
+          git init -q "$SRC"
+          git -C "$SRC" fetch -q --no-tags --depth=1 https://github.com/s4lm6n/linux-sdm845.git "$BASE"
+          git -C "$SRC" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$BASE"
+          echo "KBUILD_BUILD_TIMESTAMP=$(git -C "$SRC" show -s --format=%cD HEAD)" >> "$GITHUB_ENV"
+          dest="$SRC/lib/kunit/synthetic-lifecycle"
+          mkdir "$dest"
+          cp "$TESTS"/{lifecycle.c,lifecycle.h,fixture.h,lifecycle_kunit.c,Makefile} "$dest/"
+          printf '\nobj-$(CONFIG_KUNIT) += synthetic-lifecycle/\n' >> "$SRC/lib/kunit/Makefile"
+          test "$(df -Pk "$OUT" | awk 'END {print $4}')" -ge 3145728
+          ccache --zero-stats
+          echo "Source $BASE, gcc $(gcc -dumpfullversion), QEMU $(qemu-system-aarch64 --version | awk 'NR==1 {print $4}')" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build isolated kernel
+        timeout-minutes: 30
+        run: bash "$TESTS/run.sh" build
+      - name: Run synthetic suite on two guest CPUs
+        timeout-minutes: 3
+        run: bash "$TESTS/run.sh" exec
+      - name: Report compiler cache counters
+        if: always()
+        run: |
+          if [[ -n "${CCACHE_DIR:-}" ]] && command -v ccache >/dev/null; then
+            ccache --print-stats | grep -E '^(direct_cache_hit|preprocessed_cache_hit|cache_miss|cache_size_kibibyte|files_in_cache)[[:space:]]+[0-9]+$' >> "$GITHUB_STEP_SUMMARY" || true
+          fi
