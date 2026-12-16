@@ -2932,10 +2932,10 @@ index 629d6d5..ca8b9b6 100644
   * @vaddr: Virtual address of memory allocated from a TZ memory pool.
 diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
 new file mode 100644
-index 0000000..a649e1d
+index 0000000..0142c14
 --- /dev/null
 +++ b/drivers/firmware/qcom/qseecomtee.c
-@@ -0,0 +1,2001 @@
+@@ -0,0 +1,2103 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TEE driver for QSEE applications reached over the legacy QSEECOM interface.
@@ -3136,6 +3136,7 @@ index 0000000..a649e1d
 + *             listeners withdrawn, so the teardown cannot run twice.
 + */
 +struct qseecom_tee_context {
++	struct qseecom_tee_listener fixture;
 +	struct qseecom_tee *qtee;
 +	struct mutex mutex;
 +	struct list_head sessions;
@@ -4345,6 +4346,16 @@ index 0000000..a649e1d
 +	scoped_guard(mutex, &qtee->supp.mutex) {
 +		bool was_receiver = qtee->supp.recv_ctx == ctx;
 +
++		/* No firmware waiter owns a context-only fixture. */
++		if (was_receiver && qtee->supp.req == &ctxdata->fixture) {
++			qtee->supp.req = NULL;
++			qtee->supp.pending = false;
++			qtee->supp.taken = false;
++			qtee->supp.answered = false;
++			qtee->supp.taken_gen = 0;
++			qtee->supp.status = QSEECOM_LISTENER_FAILURE;
++		}
++
 +		if (was_receiver)
 +			WRITE_ONCE(qtee->supp.recv_ctx, NULL);
 +
@@ -4784,14 +4795,105 @@ index 0000000..a649e1d
 +	.flags = TEE_DESC_PRIVILEGED,
 +};
 +
-+/* Real context lifetimes without session, command or listener dispatch. */
++/* Context mode never dispatches commands or listeners to firmware. */
 +static const struct tee_driver_ops fpc_context_client_ops = {
 +	.get_version = qseecom_tee_get_version,
 +	.open = qseecom_tee_open,
 +	.release = qseecom_tee_release,
 +};
 +
++/* Local context-mode fixture. No SCM registration, app, memory or worker.
++ * A single synthetic callback is posted by OPEN_SESSION. CLOSE_SESSION
++ * consumes it and reports completion. Context destruction cancels it.
++ */
++#define FPC84_SERVICE 0x46504354U
++
++static int fpc84_register(struct tee_context *ctx,
++			  struct tee_ioctl_open_session_arg *arg,
++			  struct tee_param *p)
++{
++	struct qseecom_tee_context *c = ctx->data;
++	struct qseecom_tee_supp *s = &c->qtee->supp;
++
++	if (!qseecom_tee_uuid_is_null(arg->uuid) || arg->num_params != 1 ||
++	    p[0].attr != TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT ||
++	    p[0].u.value.a != FPC84_SERVICE || p[0].u.value.b || p[0].u.value.c)
++		return -EINVAL;
++
++	guard(mutex)(&s->mutex);
++	if (s->recv_ctx || s->req)
++		return -EBUSY;
++	if (s->req_gen == U32_MAX)
++		return -EOVERFLOW;
++	s->req_gen++;
++	s->recv_ctx = ctx;
++	s->req = &c->fixture;
++	s->taken = false;
++	s->answered = false;
++	s->pending = true;
++	s->status = QSEECOM_LISTENER_FAILURE;
++	arg->session = s->req_gen;
++	arg->ret = 0;
++	arg->ret_origin = 0;
++	return 0;
++}
++
++static int fpc84_recv(struct tee_context *ctx, u32 *func, u32 *num,
++		      struct tee_param *p)
++{
++	struct qseecom_tee_context *c = ctx->data;
++	struct qseecom_tee_supp *s = &c->qtee->supp;
++	unsigned int i;
++
++	/* The TEE core delegates incoming memref cleanup to supp_recv. */
++	for (i = 0; i < *num; i++)
++		if (tee_param_is_memref(p + i) && p[i].u.memref.shm)
++			tee_shm_put(p[i].u.memref.shm);
++	if (*num != 2 || p[0].attr || p[1].attr)
++		return -EINVAL;
++
++	guard(mutex)(&s->mutex);
++	if (s->recv_ctx != ctx || s->req != &c->fixture)
++		return -ENOTCONN;
++	if (!s->pending || s->taken || s->answered)
++		return -EAGAIN;
++	s->taken = true;
++	s->taken_gen = s->req_gen;
++	s->pending = false;
++	*func = FPC84_SERVICE;
++	p[0] = (struct tee_param){ .attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT };
++	p[0].u.value.a = s->req_gen;
++	p[1] = (struct tee_param){};
++	return 0;
++}
++
++static int fpc84_finish(struct tee_context *ctx, u32 session)
++{
++	struct qseecom_tee_context *c = ctx->data;
++	struct qseecom_tee_supp *s = &c->qtee->supp;
++	int ret;
++
++	guard(mutex)(&s->mutex);
++	if (s->recv_ctx != ctx || s->req != &c->fixture ||
++	    session != s->req_gen)
++		return -ESTALE;
++	ret = !s->answered ? -ECANCELED :
++	      s->status == QSEECOM_LISTENER_SUCCESS ? 0 : -EIO;
++	s->req = NULL;
++	s->recv_ctx = NULL;
++	s->pending = false;
++	s->taken = false;
++	s->answered = false;
++	s->taken_gen = 0;
++	s->status = QSEECOM_LISTENER_FAILURE;
++	return ret;
++}
++
 +static const struct tee_driver_ops fpc_context_supp_ops = {
++	.open_session = fpc84_register,
++	.close_session = fpc84_finish,
++	.supp_recv = fpc84_recv,
++	.supp_send = qseecom_tee_supp_send,
 +	.get_version = qseecom_tee_get_version,
 +	.open = qseecom_tee_supp_open,
 +	.close_context = qseecom_tee_supp_close_context,
@@ -4899,7 +5001,7 @@ index 0000000..a649e1d
 +
 +	platform_set_drvdata(pdev, qtee);
 +	if (contexts)
-+		dev_info(dev, "fpc80: client and supplicant contexts only\n");
++		dev_info(dev, "fpc84: isolated local callback ready\n");
 +
 +	return 0;
 +
