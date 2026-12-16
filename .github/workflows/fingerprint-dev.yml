@@ -54,7 +54,7 @@ jobs:
         run: |
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
           git init linux
-          git -C linux remote add origin https://codeberg.org/magdesign/linux.git
+          git -C linux remote add origin https://github.com/s4lm6n/linux-sdm845.git
           git -C linux fetch --depth=1 origin "$COMMIT"
           git -C linux checkout --detach FETCH_HEAD
           test "$(git -C linux rev-parse HEAD)" = "$COMMIT"
