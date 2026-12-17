@@ -79,10 +79,26 @@ class Reporter(unittest.TestCase):
                      b"<3>unclassified\n"+GOOD, b"x"*report.LIMIT+GOOD]:
             self.assertFalse(report.valid(data))
 
+    def test_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"serial"
+            path.write_bytes(b"<6>Linux version guest-canary\n<6>ok 1 disconnect_add\n<3>BUG: KASAN: guest-canary\n")
+            proc = subprocess.run(["python3", str(HERE/"report.py"), "--diagnose", str(path)],
+                                  capture_output=True, timeout=5)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn(b"kernel banner", proc.stdout)
+            self.assertIn(b"PASS disconnect_add", proc.stdout)
+            self.assertIn(b"KASAN", proc.stdout)
+            self.assertNotIn(b"guest-canary", proc.stdout+proc.stderr)
+            path.write_bytes(b"")
+            proc = subprocess.run(["python3", str(HERE/"report.py"), "--diagnose", str(path)],
+                                  capture_output=True, timeout=5)
+            self.assertIn(b"milestones none", proc.stdout)
+
     def test_wrapper(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for command in ("bash", "cat", "python3", "timeout"):
+            for command in ("bash", "cat", "python3", "timeout", "tee"):
                 (root/command).symlink_to(shutil.which(command))
             vm = root/"qemu-system-aarch64"
             vm.write_text('#!/bin/sh\ncat sample\nexit "$STUB_STATUS"\n')

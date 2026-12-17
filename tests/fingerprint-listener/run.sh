@@ -34,15 +34,18 @@ build)
 exec)
     cd "$WORK"
     rc=0
-    timeout --signal=KILL 120s qemu-system-aarch64 \
+    (ulimit -f 8192; exec timeout --signal=KILL 120s qemu-system-aarch64 \
         -no-user-config -nodefaults -machine virt,gic-version=3 -accel tcg \
         -cpu max -smp 2 -m 2048 -display none -monitor none -serial stdio \
         -nic none -no-reboot -kernel "$out/arch/arm64/boot/Image" \
         -append 'console=ttyAMA0 console_msg_format=syslog loglevel=7 kunit.enable=1 kunit.filter_glob=listener019 kunit_shutdown=poweroff panic_on_warn=1 panic=1' \
-        </dev/null > "$WORK/guest.log" 2>&1 || rc=$?
+        </dev/null > "$WORK/guest.log" 2>&1) || rc=$?
     report=0
     timeout --signal=KILL 10s python3 "$TESTS/report.py" "$WORK/guest.log" >> "$GITHUB_STEP_SUMMARY" || report=$?
-    printf 'VM status %d. Reporter status %d.\n' "$rc" "$report" >> "$GITHUB_STEP_SUMMARY"
+    diag=0
+    timeout --signal=KILL 10s python3 "$TESTS/report.py" --diagnose "$WORK/guest.log" | tee -a "$GITHUB_STEP_SUMMARY" || diag=$?
+    printf 'VM status %d. Reporter status %d. Diagnostic status %d.\n' "$rc" "$report" "$diag" | tee -a "$GITHUB_STEP_SUMMARY"
+    if (( rc == 0 && report == 0 && diag != 0 )); then exit "$diag"; fi
     if (( rc != 0 )); then exit "$rc"; fi
     exit "$report"
     ;;

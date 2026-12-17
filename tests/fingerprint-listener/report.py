@@ -83,5 +83,56 @@ def main(path):
     return 0 if passed else 1
 
 
+def diagnose(path):
+    """Bounded allowlisted observations; never a PASS verdict or raw serial."""
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(LIMIT + 1)
+    except OSError:
+        print("Diagnostic: serial unavailable")
+        return 1
+    print("Diagnostic: serial bytes sampled", len(data))
+    print("Diagnostic: sample capped", len(data) > LIMIT)
+    lines = data[:LIMIT].decode("utf-8", errors="replace").splitlines()
+    milestones = set()
+    outcomes = []
+    faults = set()
+    for raw in lines:
+        line = PREFIX.sub("", raw, count=1).strip()
+        for name, pattern in (
+            ("kernel banner", r"^Linux version "),
+            ("command line", r"^Kernel command line:"),
+            ("KASAN init", r"^KernelAddressSanitizer initialized"),
+            ("lockdep init", r"^Lock dependency validator:"),
+            ("secondary CPUs", r"^SMP: Total of|^smp: Brought up"),
+            ("KTAP header", r"^KTAP version 1$"),
+            ("listener suite", r"^# Subtest: listener019$"),
+            ("suite result", r"^(?:not )?ok 1 listener019$"),
+            ("power down", r"^reboot: Power down$"),
+        ):
+            if re.search(pattern, line):
+                milestones.add(name)
+        for i, case in enumerate(CASES, 1):
+            if re.fullmatch(r"(?:not )?ok " + str(i) + " " + case, line):
+                if len(outcomes) < 16:
+                    outcomes.append(("FAIL" if line.startswith("not ") else "PASS", case))
+        for name, pattern in (
+            ("KASAN", r"BUG: KASAN|KASAN:"),
+            ("locking", r"circular locking|lockdep:|locking correctness|held lock freed"),
+            ("panic", r"Kernel panic|Oops:|Call trace:"),
+            ("warning", r"WARNING:|BUG:"),
+            ("timeout", r"timed out|timeout|hung task|lockup"),
+            ("QEMU error", r"qemu-system-.*:"),
+        ):
+            if re.search(pattern, line, re.I):
+                faults.add(name)
+    print("Diagnostic: milestones", ", ".join(sorted(milestones)) or "none")
+    print("Diagnostic: case records", ", ".join(status + " " + case for status, case in outcomes) or "none")
+    print("Diagnostic: fault categories", ", ".join(sorted(faults)) or "none observed")
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--diagnose":
+        sys.exit(diagnose(Path(sys.argv[2])))
     sys.exit(main(Path(sys.argv[1])))
