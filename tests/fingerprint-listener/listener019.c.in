@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Test-only static copies from the pinned tree. See generate.py for seams.
+#include <kunit/test.h>
+#include <kunit/resource.h>
+#include <linux/kthread.h>
+#include <linux/sched/task.h>
+#include <linux/tee_core.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+#include "../../drivers/firmware/qcom/qcom_scm.h"
+#include "../../drivers/firmware/qcom/qsee_lease.h"
+
+#if IS_ENABLED(CONFIG_QCOM_SCM) || IS_ENABLED(CONFIG_TEE) || !IS_BUILTIN(CONFIG_KUNIT)
+#error "Use the isolated built-in KUnit config"
+#endif
+
+/* TYPES */
+#define LIMIT msecs_to_jiffies(2000)
+#define QSEECOM_TEE_SUPP_TIMEOUT LIMIT
+#define LEN 0x5000
+#define SERVICE 11
+enum job_id { ADD, CALLBACK, CLOSE, RECEIVE, JOBS };
+struct job {
+	struct task_struct *task;
+	struct completion done;
+	enum job_id id;
+	int rc;
+};
+
+struct fixture {
+	struct kunit *test;
+	struct { struct qseecom_tee *qtee; } receiver;
+	struct qseecom_tee q;
+	struct qseecom_tee_context c;
+	struct tee_device dev;
+	struct tee_shm_pool pool;
+	struct tee_context *ctx;
+	struct tee_shm *shm;
+	struct qseecom_tee_listener *listener;
+	struct qseecom_tee_session *session;
+	struct qcom_scm_qseecom_listener *slots[QSEE_LOCAL_SLOTS];
+	phys_addr_t bases[QSEE_LOCAL_SLOTS];
+	struct mutex transaction, receiver_lock;
+	struct completion adding, proceed, pending, retiring, reply, finish, claimed;
+	struct job jobs[JOBS];
+	bool pause_add, pause_reply, fail_session, blocked, quarantined;
+	int denied, drop_error, adds, drops, replies, frees, ctx_puts, pool_puts;
+	u64 drop_result, answer;
+	u32 sid;
+	u8 *dma, *staging;
+	atomic_t faults;
+};
+
+/* KUnit executes this suite serially. Only its joined workers share fx. */
+static struct fixture *fx;
+#define qcom_scm_qseecom_call_lock (fx->transaction)
+#define fpc_receiver_lock (fx->receiver_lock)
+#define qsee_local_listeners (fx->slots)
+#define qsee_listener_base (fx->bases)
+#define qcom_scm_qseecom_quarantined (fx->blocked)
+#define fpc_owner (*fx)
+#define fake_dev_err(...) do { } while (0)
+#define fake_dev_warn(...) do { } while (0)
+#define fake_dev_warn_once(...) do { } while (0)
+#define fake_qcom_scm_fpc_trial() false
+#define fake_qseecom_tee_supp_load_app(...) (-EOPNOTSUPP)
+static int fake_qseecom_tee_app_put(struct qseecom_tee *q, u32 id, u32 gen)
+{
+	return -EOPNOTSUPP;
+}
+#define fake_kfree(p) kunit_kfree(fx->test, (p))
+#define bounded_recv(w, cond) ({ \
+	long __rc; \
+	complete(&fx->claimed); \
+	__rc = wait_event_interruptible_timeout(w, (cond), LIMIT); \
+	__rc <= 0; \
+})
+
+static void check(bool ok)
+{
+	if (!ok)
+		atomic_inc(&fx->faults);
+}
+
+static int fake_qsee_local_gate(bool owned)
+{
+	lockdep_assert_held(&fx->transaction);
+	return fx->blocked ? -ESHUTDOWN : fx->denied;
+}
+
+static void *fake_qcom_tzmem_alloc(void *pool, size_t len, gfp_t flags)
+{
+	check(len == LEN);
+	return len == LEN ? fx->dma : NULL;
+}
+
+static int fake_qcom_tzmem_validate_range(void *addr, size_t len, phys_addr_t *phys)
+{
+	if (addr != fx->dma || len != LEN || fx->quarantined)
+		return -EINVAL;
+	*phys = 0x10000;
+	return 0;
+}
+
+static void fake_qcom_tzmem_quarantine(void *addr)
+{
+	lockdep_assert_held(&fx->transaction);
+	check(addr == fx->dma);
+	fx->quarantined = true;
+}
+
+static void fake_qcom_tzmem_free(void *addr)
+{
+	lockdep_assert_not_held(&fx->transaction);
+	lockdep_assert_not_held(&fx->q.supp.mutex);
+	check(addr == fx->dma && !fx->quarantined && !fx->frees);
+	fx->frees++;
+}
+
+static int fake_qcom_scm_qseecom_call(const struct qcom_scm_desc *d,
+				      struct qcom_scm_qseecom_resp *r)
+{
+	lockdep_assert_held(&fx->transaction);
+	lockdep_assert_not_held(&fx->q.supp.mutex);
+	lockdep_assert_not_held(&fx->c.mutex);
+	if (d->owner != QSEECOM_TZ_OWNER_QSEE_OS || d->svc != QSEE_LISTENER_SVC ||
+	    d->args[0] != SERVICE)
+		return -EPROTO;
+	*r = (struct qcom_scm_qseecom_resp){};
+	switch (d->cmd) {
+	case QSEE_LISTENER_ADD:
+		fx->adds++;
+		check(d->args[1] == 0x10000 && d->args[2] == LEN);
+		complete(&fx->adding);
+		if (fx->pause_add && !wait_for_completion_timeout(&fx->proceed, LIMIT))
+			return -ETIMEDOUT;
+		return 0;
+	case QSEE_LISTENER_REPLY:
+		fx->replies++;
+		fx->answer = d->args[1];
+		complete(&fx->reply);
+		if (fx->pause_reply && !wait_for_completion_timeout(&fx->finish, LIMIT))
+			return -ETIMEDOUT;
+		return 0;
+	case QSEE_LISTENER_DROP:
+		check(!fx->frees && !fx->listener->active);
+		if (fx->pause_reply)
+			check(fx->replies == 1);
+		fx->drops++;
+		r->result = fx->drop_result;
+		return fx->drop_error;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+/* PATHS */
+
+static void pool_free(struct tee_shm_pool *pool, struct tee_shm *s)
+{
+	lockdep_assert_not_held(&fx->dev.mutex);
+	lockdep_assert_not_held(&fx->transaction);
+	check(s == fx->shm && !fx->ctx_puts && fx->frees == 1);
+	fx->pool_puts++;
+}
+
+static void context_release(struct tee_context *ctx)
+{
+	lockdep_assert_not_held(&fx->dev.mutex);
+	lockdep_assert_not_held(&fx->transaction);
+	check(fx->pool_puts == 1 && fx->dev.num_users == 1);
+	fx->ctx_puts++;
+}
+static const struct tee_shm_pool_ops pool_ops = { .free = pool_free };
+static const struct tee_driver_ops driver_ops = { .release = context_release };
+static const struct tee_desc desc019 = { .ops = &driver_ops };
+
+static int add_listener(void)
+{
+	struct tee_ioctl_open_session_arg arg = { .num_params = 2 };
+	struct tee_param p[2] = {
+		{ .attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT, .u.value.a = SERVICE },
+		{ .attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT,
+		  .u.memref = { .shm = fx->shm, .size = LEN } }
+	};
+	int ret = qseecom_tee_supp_open_session(fx->ctx, &arg, p);
+
+	if (!ret)
+		fx->sid = arg.session;
+	return ret;
+}
+
+static int dispatch(void)
+{
+	struct qcom_scm_qseecom_resp r = {
+		.result = QSEECOM_RESULT_INCOMPLETE,
+		.resp_type = QSEECOM_SCM_RES_QSEOS_LISTENER_ID,
+		.data = SERVICE
+	};
+
+	guard(mutex)(&fx->transaction);
+	return qsee_local_continue(&r);
+}
+
+static int worker(void *data)
+{
+	struct job *j = data;
+	struct tee_param p[2] = {};
+	u32 func, n = ARRAY_SIZE(p);
+
+	switch (j->id) {
+	case ADD:
+		j->rc = add_listener();
+		break;
+	case CALLBACK:
+		j->rc = dispatch();
+		break;
+	case CLOSE:
+		j->rc = qseecom_tee_supp_close_session(fx->ctx, fx->sid);
+		break;
+	case RECEIVE:
+		j->rc = qseecom_tee_supp_recv(fx->ctx, &func, &n, p);
+		break;
+	default:
+		j->rc = -EINVAL;
+	}
+	complete(&j->done);
+	return 0;
+}
+
+static int launch(enum job_id id)
+{
+	struct job *j = &fx->jobs[id];
+	struct task_struct *t;
+
+	j->id = id;
+	init_completion(&j->done);
+	t = kthread_create(worker, j, "listener019-%d", id);
+	if (IS_ERR(t))
+		return PTR_ERR(t);
+	get_task_struct(t);
+	j->task = t;
+	wake_up_process(t);
+	return 0;
+}
+
+static void cleanup(void *data)
+{
+	struct fixture *f = data;
+	int i;
+
+	complete_all(&f->proceed);
+	complete_all(&f->finish);
+	fpc_disconnect(&f->q);
+	for (i = 0; i < JOBS; i++)
+		if (f->jobs[i].task)
+			kthread_stop_put(f->jobs[i].task);
+	KUNIT_EXPECT_EQ(f->test, atomic_read(&f->faults), 0);
+	idr_destroy(&f->dev.idr);
+	fx = NULL;
+}
+
+static int setup(struct kunit *test)
+{
+	struct fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	int rc;
+
+	if (!f)
+		return -ENOMEM;
+	f->test = test;
+	f->listener = kunit_kzalloc(test, sizeof(*f->listener), GFP_KERNEL);
+	f->session = kunit_kzalloc(test, sizeof(*f->session), GFP_KERNEL);
+	f->ctx = kunit_kzalloc(test, sizeof(*f->ctx), GFP_KERNEL);
+	f->shm = kunit_kzalloc(test, sizeof(*f->shm), GFP_KERNEL);
+	f->dma = kunit_kzalloc(test, LEN, GFP_KERNEL);
+	f->staging = kunit_kzalloc(test, LEN, GFP_KERNEL);
+	if (!f->listener || !f->session || !f->ctx || !f->shm || !f->dma || !f->staging)
+		return -ENOMEM;
+	f->dma[0] = 0x5a;
+	mutex_init(&f->transaction);
+	mutex_init(&f->receiver_lock);
+	mutex_init(&f->dev.mutex);
+	mutex_init(&f->q.supp.mutex);
+	mutex_init(&f->c.mutex);
+	init_waitqueue_head(&f->q.supp.wq);
+	init_completion(&f->dev.c_no_users);
+	init_completion(&f->adding);
+	init_completion(&f->proceed);
+	init_completion(&f->pending);
+	init_completion(&f->retiring);
+	init_completion(&f->reply);
+	init_completion(&f->finish);
+	init_completion(&f->claimed);
+	INIT_LIST_HEAD(&f->c.sessions);
+	INIT_LIST_HEAD(&f->c.listeners);
+	f->q.supp.users = 1;
+	f->q.supp.recv_ctx = f->ctx;
+	f->q.supp.epoch = 1;
+	f->c.qtee = &f->q;
+	f->pool.ops = &pool_ops;
+	f->dev.pool = &f->pool;
+	f->dev.desc = &desc019;
+	f->dev.num_users = 2; /* file and SHM, no registered device */
+	f->ctx->teedev = &f->dev;
+	f->ctx->data = &f->c;
+	kref_init(&f->ctx->refcount);
+	kref_get(&f->ctx->refcount);
+	f->shm->ctx = f->ctx;
+	f->shm->kaddr = f->staging;
+	f->shm->size = LEN;
+	f->shm->flags = TEE_SHM_POOL;
+	refcount_set(&f->shm->refcount, 1);
+	idr_init(&f->dev.idr);
+	fx = f;
+	rc = kunit_add_action_or_reset(test, cleanup, f);
+	if (rc)
+		return rc;
+	rc = idr_alloc(&f->dev.idr, f->shm, 1, 2, GFP_KERNEL);
+	if (rc < 0)
+		return rc;
+	f->shm->id = rc;
+	return 0;
+}
+
+#define WAIT_FOR(test, event) \
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&(event), LIMIT), 0UL)
+#define JOIN_JOB(test, id, result) do { \
+	WAIT_FOR(test, fx->jobs[id].done); \
+	KUNIT_ASSERT_EQ(test, fx->jobs[id].rc, result); \
+} while (0)
+
+static int slot_index(void)
+{
+	guard(mutex)(&fx->transaction);
+	return qsee_listener_slot(SERVICE);
+}
+
+static void check_final(struct kunit *test)
+{
+	KUNIT_ASSERT_LT(test, slot_index(), 0);
+	KUNIT_EXPECT_EQ(test, fx->drops, 1);
+	KUNIT_EXPECT_EQ(test, fx->frees, 1);
+	KUNIT_EXPECT_TRUE(test, list_empty(&fx->c.sessions));
+	KUNIT_EXPECT_TRUE(test, list_empty(&fx->c.listeners));
+	KUNIT_ASSERT_EQ(test, refcount_read(&fx->shm->refcount), 1);
+	fpc_disconnect(&fx->q);
+	local_teedev_ctx_put(fx->ctx);
+	local_tee_device_put(&fx->dev);
+	KUNIT_EXPECT_EQ(test, fx->pool_puts, 0);
+	KUNIT_EXPECT_FALSE(test, completion_done(&fx->dev.c_no_users));
+	local_tee_shm_put(fx->shm);
+	KUNIT_EXPECT_EQ(test, fx->pool_puts, 1);
+	KUNIT_EXPECT_EQ(test, fx->ctx_puts, 1);
+	KUNIT_EXPECT_TRUE(test, idr_is_empty(&fx->dev.idr));
+	KUNIT_EXPECT_TRUE(test, completion_done(&fx->dev.c_no_users));
+}
+
+static void disconnect_add(struct kunit *test)
+{
+	fx->pause_add = true;
+	KUNIT_ASSERT_EQ(test, launch(ADD), 0);
+	WAIT_FOR(test, fx->adding);
+	fpc_disconnect(&fx->q);
+	complete(&fx->proceed);
+	JOIN_JOB(test, ADD, -ENODEV);
+	KUNIT_EXPECT_EQ(test, add_listener(), -ENODEV);
+	KUNIT_EXPECT_EQ(test, fx->adds, 1);
+	KUNIT_EXPECT_EQ(test, fx->sid, 0U);
+	check_final(test);
+}
+
+static void session_failure(struct kunit *test)
+{
+	fx->fail_session = true;
+	KUNIT_EXPECT_EQ(test, add_listener(), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, fx->adds, 1);
+	check_final(test);
+}
+
+static void delayed_shm(struct kunit *test)
+{
+	KUNIT_ASSERT_EQ(test, add_listener(), 0);
+	KUNIT_ASSERT_TRUE(test, fx->listener->active);
+	KUNIT_ASSERT_EQ(test, refcount_read(&fx->shm->refcount), 2);
+	KUNIT_ASSERT_EQ(test, qseecom_tee_supp_close_session(fx->ctx, fx->sid), 0);
+	KUNIT_EXPECT_EQ(test, qseecom_tee_supp_close_session(fx->ctx, fx->sid), -EINVAL);
+	check_final(test);
+}
+
+static void pending_retire(struct kunit *test)
+{
+	fx->pause_reply = true;
+	KUNIT_ASSERT_EQ(test, add_listener(), 0);
+	KUNIT_ASSERT_EQ(test, launch(CALLBACK), 0);
+	WAIT_FOR(test, fx->pending);
+	KUNIT_EXPECT_EQ(test, fx->staging[0], 0x5a);
+	KUNIT_ASSERT_EQ(test, launch(CLOSE), 0);
+	WAIT_FOR(test, fx->retiring);
+	WAIT_FOR(test, fx->reply);
+	/* Never sample the listener after close can free it on a timeout. */
+	if (mutex_trylock(&fx->transaction)) {
+		mutex_unlock(&fx->transaction);
+		KUNIT_FAIL(test, "callback reply lost its transaction lock");
+	}
+	KUNIT_EXPECT_FALSE(test, completion_done(&fx->jobs[CLOSE].done));
+	complete(&fx->finish);
+	JOIN_JOB(test, CALLBACK, 0);
+	JOIN_JOB(test, CLOSE, 0);
+	KUNIT_EXPECT_EQ(test, fx->replies, 1);
+	KUNIT_EXPECT_EQ(test, fx->answer, (u64)QSEECOM_LISTENER_FAILURE);
+	KUNIT_EXPECT_PTR_EQ(test, fx->q.supp.req, NULL);
+	check_final(test);
+}
+
+static void retained(struct kunit *test, int error)
+{
+	int index;
+
+	KUNIT_ASSERT_EQ(test, qseecom_tee_supp_close_session(fx->ctx, fx->sid), error);
+	index = slot_index();
+	KUNIT_ASSERT_GE(test, index, 0);
+	KUNIT_EXPECT_PTR_EQ(test, fx->slots[index], &fx->listener->scm);
+	KUNIT_EXPECT_FALSE(test, fx->listener->active);
+	KUNIT_EXPECT_TRUE(test, fx->quarantined);
+	KUNIT_ASSERT_EQ(test, refcount_read(&fx->shm->refcount), 2);
+	KUNIT_EXPECT_EQ(test, fx->frees, 0);
+	KUNIT_EXPECT_EQ(test, fx->drops, fx->denied ? 0 : 1);
+	KUNIT_EXPECT_EQ(test, fx->blocked, !fx->denied);
+	if (fx->denied) {
+		/* Exercise a receiver re-claim while the old slot still exists. */
+		KUNIT_ASSERT_EQ(test, launch(RECEIVE), 0);
+		WAIT_FOR(test, fx->claimed);
+		scoped_guard(mutex, &fx->q.supp.mutex) {
+			KUNIT_EXPECT_EQ(test, fx->q.supp.epoch, 2U);
+			KUNIT_EXPECT_PTR_EQ(test, fx->q.supp.recv_ctx, fx->ctx);
+		}
+		KUNIT_EXPECT_EQ(test, dispatch(), 0);
+		KUNIT_EXPECT_EQ(test, fx->answer, (u64)QSEECOM_LISTENER_FAILURE);
+		KUNIT_EXPECT_EQ(test, fx->replies, 1);
+		KUNIT_EXPECT_EQ(test, fx->staging[0], 0);
+		KUNIT_EXPECT_FALSE(test, completion_done(&fx->pending));
+		fpc_disconnect(&fx->q);
+		JOIN_JOB(test, RECEIVE, -ENOTCONN);
+	}
+	/* Drop only the synthetic file and independent mapping references. */
+	local_teedev_ctx_put(fx->ctx);
+	local_tee_device_put(&fx->dev);
+	local_tee_shm_put(fx->shm);
+	KUNIT_EXPECT_EQ(test, refcount_read(&fx->shm->refcount), 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&fx->ctx->refcount), 1U);
+	KUNIT_EXPECT_EQ(test, fx->dev.num_users, (size_t)1);
+	KUNIT_EXPECT_FALSE(test, completion_done(&fx->dev.c_no_users));
+	KUNIT_EXPECT_EQ(test, fx->pool_puts, 0);
+	KUNIT_EXPECT_EQ(test, fx->ctx_puts, 0);
+	KUNIT_EXPECT_EQ(test, fx->frees, 0);
+}
+
+static void denied_reconnect(struct kunit *test)
+{
+	KUNIT_ASSERT_EQ(test, add_listener(), 0);
+	fx->denied = -EOPNOTSUPP;
+	retained(test, -EOPNOTSUPP);
+}
+
+static void rejected_drop(struct kunit *test)
+{
+	KUNIT_ASSERT_EQ(test, add_listener(), 0);
+	fx->drop_result = QSEECOM_RESULT_FAILURE;
+	retained(test, -EIO);
+}
+
+static void uncertain_drop(struct kunit *test)
+{
+	KUNIT_ASSERT_EQ(test, add_listener(), 0);
+	fx->drop_result = QSEECOM_RESULT_INCOMPLETE;
+	retained(test, -EIO);
+}
+
+static void transport_drop(struct kunit *test)
+{
+	KUNIT_ASSERT_EQ(test, add_listener(), 0);
+	fx->drop_error = -ETIMEDOUT;
+	retained(test, -ETIMEDOUT);
+}
+
+static struct kunit_case cases019[] = {
+	KUNIT_CASE(disconnect_add),
+	KUNIT_CASE(session_failure),
+	KUNIT_CASE(delayed_shm),
+	KUNIT_CASE(pending_retire),
+	KUNIT_CASE(denied_reconnect),
+	KUNIT_CASE(rejected_drop),
+	KUNIT_CASE(uncertain_drop),
+	KUNIT_CASE(transport_drop),
+	{}
+};
+static struct kunit_suite suite019 = {
+	.name = "listener019",
+	.init = setup,
+	.test_cases = cases019,
+};
+kunit_test_suite(suite019);
+MODULE_LICENSE("GPL");
