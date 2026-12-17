@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Native SDM845 listener KUnit packages
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fingerprint-native-kunit-arm64
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 's4lm6n/kernel-build' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      TESTS: ${{ github.workspace }}/tests/fingerprint-native
+      GIT_TERMINAL_PROMPT: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tests/fingerprint-native/
+            /tests/fingerprint-listener/
+            /patches/fingerprint-dev.patch
+      - name: Validate reviewed inputs and prepare ARM64 runner
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          cd "$TESTS"
+          sha256sum -c SHA256SUMS
+          (cd "$GITHUB_WORKSPACE" && sha256sum -c "$TESTS/INPUTS.SHA256SUMS")
+          python3 -B -m unittest -v test_native
+          test "$(uname -m)" = aarch64
+          test "$(nproc)" -ge 2
+          # Preserve disk/memory headroom; fail before a partial build.
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'END { print $4 }')" -ge 12582912
+          awk '/^MemAvailable:/ { good = $2 >= 6291456 } END { exit !good }' /proc/meminfo
+          echo "WORK=$(mktemp -d "$RUNNER_TEMP/native-listener.XXXXXXXX")" >> "$GITHUB_ENV"
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends git bc bison flex build-essential libssl-dev libelf-dev dwarves cpio rsync fakeroot debhelper libdw-dev kmod zstd xz-utils libncurses-dev device-tree-compiler python3
+      - name: Generate reviewed mock from patched extraction tree
+        timeout-minutes: 10
+        run: bash "$TESTS/run.sh" stage
+      - name: Build and verify stock native kernel plus mock Debian packages
+        timeout-minutes: 160
+        run: bash "$TESTS/run.sh" build
+      - name: Upload verified versioned packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        timeout-minutes: 8
+        with:
+          name: sdm845-fpc-native-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.WORK }}/artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
