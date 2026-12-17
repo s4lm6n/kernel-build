@@ -1,0 +1,563 @@
+diff --git a/drivers/firmware/qcom/Makefile b/drivers/firmware/qcom/Makefile
+index 99fbf0a322b93ae618b9e939c67c35f6d88fc38d..c5deb17bec65e2641abc85ef9267ef8bed9bd537 100644
+--- a/drivers/firmware/qcom/Makefile
++++ b/drivers/firmware/qcom/Makefile
+@@ -13,2 +13,9 @@ obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
+ obj-$(CONFIG_QCOM_BERYLLIUM_FPC_TEST) += qcom_beryllium_fpc_test.o
+ obj-$(CONFIG_QCOM_BERYLLIUM_FPC_TEE) += qseecomtee.o
++
++# Keep the private transport exclusive even with forced y/m selections.
++ifneq ($(filter y m,$(CONFIG_TEE_QSEECOM)),)
++ifneq ($(filter y m,$(CONFIG_QCOM_BERYLLIUM_FPC_TEST) $(CONFIG_QCOM_BERYLLIUM_FPC_TEE)),)
++$(error Generic QSEECOM conflicts with the Beryllium FPC owner)
++endif
++endif
+diff --git a/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
+index 49578e78a8f57d0c39bec592acda25727395f975..c3346c7b3a88645ae773c712879e155ebdb3623b 100644
+--- a/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
++++ b/drivers/firmware/qcom/qcom_beryllium_fpc_backend.h
+@@ -29,4 +29,7 @@ int fpc_tee_release(struct fpc_tee_lease *lease, u32 id);
+ bool fpc_tee_connected(const struct fpc_tee_lease *lease);
+ const char *fpc_tee_app_state(void);
++/* Non-trial receiver and callback must survive through confirmed stop.
++ * An uncertain transaction retains both. Trial readiness is load-only.
++ */
+ int qcom_scm_fpc_load_owned(void *img, size_t mdt_len, size_t img_len,
+ 			    u32 *app_id, u32 *generation,
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index e8d17b52276c4313ecf3f1417f265b6b1373cdbc..c5d8b083bda983802509af531ba62d3a154cc24c 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -38,4 +38,5 @@
+ #include "qcom_scm.h"
+ #include "qcom_beryllium_fpc_backend.h"
++#include "qsee_lease.h"
+ #include "qcom_tzmem.h"
+ 
+@@ -2047,6 +2048,8 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+ }
+ 
+-static int qsee_local_slot(u32 id);
+-static u32 qsee_slot_gen[];
++/* No independent app table. Only the SCM lock can publish or retire this lease. */
++static struct qsee_lease qsee_owner;
++static int qsee_local_gate(bool owned);
++static bool qsee_overlaps_listener(phys_addr_t phys, size_t len);
+ static int qsee_local_continue(struct qcom_scm_qseecom_resp *res);
+ 
+@@ -2070,5 +2073,5 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+ 				 bool *uncertain)
+ {
+-	int status, slot = -1;
++	int status;
+ 
+ 	if (uncertain)
+@@ -2081,17 +2084,36 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+ 	}
+ 
+-	/* Validate local ownership and submit under the same mutex. */
+-	if (app_transaction && qcom_scm_is_qseecom_app_send(desc) &&
+-	    desc->args[0] && desc->args[0] <= U32_MAX)
+-		slot = qsee_local_slot(desc->args[0]);
+-
+-	if (generation ? slot < 0 || qsee_slot_gen[slot] != generation : slot >= 0) {
+-		status = generation ? -ESTALE : -EPERM;
++	/* Admission, callbacks and completion all precede any final stop. */
++	if (app_transaction && qcom_scm_is_qseecom_app_send(desc)) {
++		status = qsee_lease_check(&qsee_owner, desc->args[0], generation);
++		if (status == -ENOTCONN)
++			qcom_scm_qseecom_quarantined = true;
++		if (status)
++			goto unlock;
++	} else if (generation) {
++		status = -ESTALE;
+ 		goto unlock;
+ 	}
++	if (generation) {
++		status = qsee_local_gate(true);
++		if (status)
++			goto unlock;
++		if (!qsee_span32(desc->args[1], desc->args[2]) ||
++		    !qsee_span32(desc->args[3], desc->args[4])) {
++			status = -EOVERFLOW;
++			goto unlock;
++		}
++		if (qsee_overlaps_listener(desc->args[1], desc->args[2]) ||
++		    qsee_overlaps_listener(desc->args[3], desc->args[4])) {
++			status = -EBUSY;
++			goto unlock;
++		}
++	}
+ 
+ 	status = __qcom_scm_qseecom_call(desc, res);
+-	if (!status && slot >= 0 && !qcom_scm_fpc_trial())
++	if (!status && generation && !qcom_scm_fpc_trial())
+ 		status = qsee_local_continue(res);
++	if (!status && generation)
++		status = qsee_lease_check(&qsee_owner, desc->args[0], generation);
+ 
+ 	/* Version responses are not application result codes. */
+@@ -2249,20 +2271,4 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
+ 
+-/**
+- * qcom_scm_qseecom_app_send() - Send to and receive data from a given QSEE app.
+- * @app_id:   The ID of the target app.
+- * @req:      Request buffer sent to the app (must be TZ memory)
+- * @req_size: Size of the request buffer.
+- * @rsp:      Response buffer, written to by the app (must be TZ memory)
+- * @rsp_size: Size of the response buffer.
+- *
+- * Sends a request to the QSEE app associated with the given ID and read back
+- * its response. The caller must provide two DMA memory regions, one for the
+- * request and one for the response, and fill out the @req region with the
+- * respective (app-specific) request data. The QSEE app reads this and returns
+- * its response in the @rsp region.
+- *
+- * Return: Zero on success, nonzero on failure.
+- */
+ static int qsee_app_send(u32 app_id, u32 generation, void *req, size_t req_size,
+ 			 void *rsp, size_t rsp_size)
+@@ -2309,4 +2315,21 @@ static int qsee_app_send(u32 app_id, u32 generation, void *req, size_t req_size,
+ 	return 0;
+ }
++
++/**
++ * qcom_scm_qseecom_app_send() - Send to and receive data from a given QSEE app.
++ * @app_id:   The ID of the target app.
++ * @req:      Request buffer sent to the app (must be TZ memory)
++ * @req_size: Size of the request buffer.
++ * @rsp:      Response buffer, written to by the app (must be TZ memory)
++ * @rsp_size: Size of the response buffer.
++ *
++ * Sends a request to the QSEE app associated with the given ID and read back
++ * its response. The caller must provide two DMA memory regions, one for the
++ * request and one for the response, and fill out the @req region with the
++ * respective (app-specific) request data. The QSEE app reads this and returns
++ * its response in the @rsp region.
++ *
++ * Return: Zero on success, nonzero on failure.
++ */
+ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 			      void *rsp, size_t rsp_size)
+@@ -2319,7 +2342,26 @@ int qcom_scm_fpc_send_owned(u32 app_id, u32 generation, void *req, size_t req_si
+ 			    void *rsp, size_t rsp_size)
+ {
++	struct qcom_tzmem_chunk *request = NULL, *reply = NULL;
++	phys_addr_t a, b;
++	int ret;
++
+ 	if (!app_id || !generation)
+ 		return -EINVAL;
+-	return qsee_app_send(app_id, generation, req, req_size, rsp, rsp_size);
++	ret = qcom_tzmem_pin_range(req, req_size, &a, &request);
++	if (ret)
++		return ret;
++	ret = qcom_tzmem_pin_range(rsp, rsp_size, &b, &reply);
++	if (ret)
++		goto out;
++	/* The private caller owns one allocation including its indirect payload. */
++	if (request != reply || !qsee_disjoint32(a, req_size, b, rsp_size)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	ret = qsee_app_send(app_id, generation, req, req_size, rsp, rsp_size);
++out:
++	qcom_tzmem_unpin(reply);
++	qcom_tzmem_unpin(request);
++	return ret;
+ }
+ 
+@@ -2393,21 +2435,7 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
+ #define QSEE_LISTENER_REPLY 3
+ 
+-static u32 qsee_local_apps[QSEE_LOCAL_SLOTS];
+-/* Mint under the SCM transaction lock. Never reuse a generation this boot. */
+-static u32 qsee_slot_gen[QSEE_LOCAL_SLOTS];
+ static u32 qsee_last_gen;
+ static struct qcom_scm_qseecom_listener *qsee_local_listeners[QSEE_LOCAL_SLOTS];
+ 
+-static int qsee_local_slot(u32 id)
+-{
+-	int i;
+-
+-	lockdep_assert_held(&qcom_scm_qseecom_call_lock);
+-	for (i = 0; i < QSEE_LOCAL_SLOTS; i++)
+-		if (qsee_local_apps[i] == id)
+-			return i;
+-	return -1;
+-}
+-
+ static int qsee_listener_slot(u32 id)
+ {
+@@ -2515,5 +2543,5 @@ static int qsee_local_range(void *buf, size_t len, phys_addr_t *phys)
+ 	if (ret)
+ 		return ret;
+-	if (!*phys || *phys > U32_MAX - (len - 1))
++	if (!qsee_span32(*phys, len))
+ 		return -EOVERFLOW;
+ 	if (qsee_overlaps_listener(*phys, len))
+@@ -2529,7 +2557,8 @@ int qcom_scm_fpc_load_owned(void *img, size_t mdt_len, size_t img_len,
+ 	struct qcom_scm_desc desc = {};
+ 	phys_addr_t phys;
++	struct qcom_tzmem_chunk *image_pin = NULL;
+ 	int ret;
+ 
+-	if (!app_id || !generation || generation == app_id || !receiver_ready)
++	if (!app_id || !generation || generation == app_id || !receiver_ready || !receiver)
+ 		return -EINVAL;
+ 	*app_id = 0;
+@@ -2546,8 +2575,11 @@ int qcom_scm_fpc_load_owned(void *img, size_t mdt_len, size_t img_len,
+ 	}
+ 	/* This interface owns one app name and one local instance. */
+-	if (qsee_local_apps[0]) {
++	if (qsee_owner.id) {
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
++	ret = qcom_tzmem_pin_range(img, img_len, &phys, &image_pin);
++	if (ret)
++		goto out;
+ 	ret = qsee_local_range(img, img_len, &phys);
+ 	if (ret)
+@@ -2577,15 +2609,29 @@ int qcom_scm_fpc_load_owned(void *img, size_t mdt_len, size_t img_len,
+ 	ret = qsee_local_transaction(&desc, &res, true);
+ 	if (!ret && (res.resp_type != QSEECOM_SCM_RES_APP_ID || !res.data ||
+-		     res.data > U32_MAX || qsee_local_slot(res.data) >= 0)) {
++		     res.data > U32_MAX)) {
+ 		qcom_scm_qseecom_quarantined = true;
+ 		ret = -EPROTO;
+ 	}
++	if (!ret) {
++		qsee_owner.id = res.data;
++		qsee_owner.generation = ++qsee_last_gen;
++		/* The presence trial has no supplicant. Never retain its caller. */
++		if (!qcom_scm_fpc_trial()) {
++			qsee_owner.ready = receiver_ready;
++			qsee_owner.receiver = receiver;
++			if (!receiver_ready(receiver)) {
++				qcom_scm_qseecom_quarantined = true;
++				ret = -ENOTCONN;
++			}
++		}
++	}
+ 	if (qcom_scm_qseecom_quarantined)
+ 		qcom_tzmem_quarantine(img);
+ 	if (!ret) {
+-		*app_id = qsee_local_apps[0] = res.data;
+-		*generation = qsee_slot_gen[0] = ++qsee_last_gen;
++		*app_id = qsee_owner.id;
++		*generation = qsee_owner.generation;
+ 	}
+ out:
++	qcom_tzmem_unpin(image_pin);
+ 	mutex_unlock(&qcom_scm_qseecom_call_lock);
+ 	return ret;
+@@ -2596,21 +2642,18 @@ int qcom_scm_fpc_stop_owned(u32 app_id, u32 generation)
+ 	struct qcom_scm_qseecom_resp res = {};
+ 	struct qcom_scm_desc desc = {};
+-	int ret, slot;
++	int ret;
+ 
+-	if (!app_id)
++	if (!app_id || !generation)
+ 		return -EINVAL;
++	/* FPC_STOPPING has closed admission. The mutex drains synchronous work. */
+ 	mutex_lock(&qcom_scm_qseecom_call_lock);
+ 	ret = qsee_local_gate(true);
+ 	if (ret)
+ 		goto out;
+-	slot = qsee_local_slot(app_id);
+-	if (slot < 0) {
+-		ret = -ENOENT;
+-		goto out;
+-	}
+-	if (!generation || generation != qsee_slot_gen[slot]) {
+-		ret = -ESTALE;
++	ret = qsee_lease_check(&qsee_owner, app_id, generation);
++	if (ret == -ENOTCONN)
++		qcom_scm_qseecom_quarantined = true;
++	if (ret)
+ 		goto out;
+-	}
+ 	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+ 	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+@@ -2624,10 +2667,11 @@ int qcom_scm_fpc_stop_owned(u32 app_id, u32 generation)
+ 			 ret, res.resp_type == QSEECOM_SCM_RES_APP_ID,
+ 			 res.data == app_id, !res.resp_type && !res.data);
++	if (!ret)
++		ret = qsee_lease_check(&qsee_owner, app_id, generation);
+ 	if (ret || res.resp_type != QSEECOM_SCM_RES_APP_ID || res.data != app_id) {
+ 		qcom_scm_qseecom_quarantined = true;
+ 		ret = ret ?: -EPROTO;
+ 	} else {
+-		qsee_local_apps[slot] = 0;
+-		qsee_slot_gen[slot] = 0;
++		qsee_owner = (struct qsee_lease){};
+ 	}
+ out:
+@@ -2735,4 +2779,5 @@ bool qcom_scm_fpc_transport_allowed(void)
+ }
+ 
++#if !IS_ENABLED(CONFIG_QCOM_BERYLLIUM_FPC_TEE)
+ /* Adapted from Wrobelda's QSEECOM application lifecycle implementation.
+  * Private kernel client only. Firmware authentication is performed by QSEE.
+@@ -2821,4 +2866,5 @@ int qcom_scm_fpc_stop(u32 id)
+ 	return ret;
+ }
++#endif /* !CONFIG_QCOM_BERYLLIUM_FPC_TEE */
+ #endif
+ 
+diff --git a/drivers/firmware/qcom/qcom_scm.h b/drivers/firmware/qcom/qcom_scm.h
+index ec4c386008e5235ef67bd1f6f6f67dce12251c1d..4dd9578fbd8e76b043120ead0d68d76b1c184ce4 100644
+--- a/drivers/firmware/qcom/qcom_scm.h
++++ b/drivers/firmware/qcom/qcom_scm.h
+@@ -107,4 +107,8 @@ static inline bool qcom_scm_is_qseecom_app_send(const struct qcom_scm_desc *desc
+ }
+ 
++struct qcom_tzmem_chunk;
++int qcom_tzmem_pin_range(void *addr, size_t len, phys_addr_t *phys,
++			 struct qcom_tzmem_chunk **pin);
++void qcom_tzmem_unpin(struct qcom_tzmem_chunk *pin);
+ void qcom_tzmem_quarantine(void *vaddr);
+ int qcom_tzmem_validate_range(void *vaddr, size_t size, phys_addr_t *paddr);
+diff --git a/drivers/firmware/qcom/qcom_tzmem.c b/drivers/firmware/qcom/qcom_tzmem.c
+index ca8b9b6fb43c9815772b3d91c91c5b7ad8a6b5cd..57abc06dedce0072c20fb53dd4c8cf6eb5686709 100644
+--- a/drivers/firmware/qcom/qcom_tzmem.c
++++ b/drivers/firmware/qcom/qcom_tzmem.c
+@@ -45,4 +45,5 @@ struct qcom_tzmem_chunk {
+ 	size_t size; /* page-aligned backing allocation */
+ 	size_t requested_size;
++	unsigned int pins;
+ 	bool quarantined;
+ 	struct qcom_tzmem_pool *owner;
+@@ -325,4 +326,6 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
+ 			if (chunk->owner == pool) {
+ 				non_empty = true;
++				if (WARN_ON_ONCE(chunk->pins))
++					chunk->quarantined = true;
+ 				quarantined |= chunk->quarantined;
+ 			}
+@@ -336,5 +339,7 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
+ 	}
+ 
+-	WARN(non_empty, "Freeing TZ memory pool with memory still allocated");
++	/* Never race a later pin against destruction of a nonempty pool. */
++	if (WARN(non_empty, "Freeing TZ memory pool with memory still allocated"))
++		return;
+ 
+ 	list_for_each_entry_safe(area, next, &pool->areas, list) {
+@@ -498,4 +503,6 @@ void qcom_tzmem_free(void *vaddr)
+ 		chunk = radix_tree_lookup(&qcom_tzmem_chunks,
+ 					  (unsigned long)vaddr);
++		if (chunk && WARN_ON_ONCE(chunk->pins))
++			chunk->quarantined = true;
+ 		if (chunk && chunk->quarantined)
+ 			return;
+@@ -523,4 +530,11 @@ EXPORT_SYMBOL_GPL(qcom_tzmem_free);
+  */
+ int qcom_tzmem_validate_range(void *vaddr, size_t size, phys_addr_t *paddr)
++{
++	return qcom_tzmem_pin_range(vaddr, size, paddr, NULL);
++}
++
++/* Validation and optional acquisition are atomic against chunk removal. */
++int qcom_tzmem_pin_range(void *vaddr, size_t size, phys_addr_t *paddr,
++			 struct qcom_tzmem_chunk **pin)
+ {
+ 	unsigned long addr = (unsigned long)vaddr;
+@@ -553,4 +567,12 @@ int qcom_tzmem_validate_range(void *vaddr, size_t size, phys_addr_t *paddr)
+ 		if (!phys || phys == (phys_addr_t)-1)
+ 			return -EFAULT;
++		if (size - 1 > PHYS_ADDR_MAX - phys)
++			return -EOVERFLOW;
++		if (pin) {
++			if (chunk->pins == UINT_MAX)
++				return -EOVERFLOW;
++			chunk->pins++;
++			*pin = chunk;
++		}
+ 		*paddr = phys;
+ 		return 0;
+@@ -560,4 +582,15 @@ int qcom_tzmem_validate_range(void *vaddr, size_t size, phys_addr_t *paddr)
+ }
+ 
++/**
++ * qcom_tzmem_unpin() - Drop a temporary reference, never clear quarantine.
++ * @pin: Reference acquired while validating a range, or NULL.
++ */
++void qcom_tzmem_unpin(struct qcom_tzmem_chunk *pin)
++{
++	guard(spinlock_irqsave)(&qcom_tzmem_chunks_lock);
++	if (pin && !WARN_ON_ONCE(!pin->pins))
++		pin->pins--;
++}
++
+ /**
+  * qcom_tzmem_to_phys() - Map the virtual address of TZ memory to physical.
+diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
+index 66bbba7cf99ab50b01195aea6e802df6af71585b..2b69a64ab35f0bd129d5399d57253d344ff6877f 100644
+--- a/drivers/firmware/qcom/qseecomtee.c
++++ b/drivers/firmware/qcom/qseecomtee.c
+@@ -91,4 +91,5 @@
+  * @pending:  A request is posted. Readable without @mutex, for the wait.
+  * @epoch: Receiver generation. Zero is never valid.
++ * @observed_gen: Last request generation seen by the diagnostic observer.
+  * @req_gen:  Bumped for every request posted.
+  * @taken_gen: The generation the supplicant last took.
+@@ -189,4 +190,7 @@ struct qseecom_tee_session {
+ /**
+  * struct qseecom_tee_context - Per-context state.
++ * @observer: Generation captured by the diagnostic context.
++ * @consumed: Whether the diagnostic observation was consumed.
++ * @fixture: Context-only listener fixture.
+  * @qtee:      Driver instance.
+  * @mutex:     Protects @sessions, @listeners and @next_session_id.
+@@ -379,4 +383,10 @@ enum fpc_app_phase {
+ };
+ 
++struct fpc_load_receiver {
++	struct qseecom_tee *qtee;
++	struct tee_context *ctx;
++	u32 epoch;
++};
++
+ static DEFINE_MUTEX(fpc_owner_lock);
+ static struct {
+@@ -384,4 +394,5 @@ static struct {
+ 	struct qseecom_tee *device;
+ 	struct tee_context *borrower;
++	struct fpc_load_receiver receiver;
+ 	u32 id, generation, users, epoch;
+ } fpc_owner;
+@@ -451,8 +462,34 @@ static bool fpc_listener_allowed(u32 id, size_t bytes)
+ }
+ 
+-struct fpc_load_receiver {
+-	struct qseecom_tee *qtee;
+-	u32 epoch;
+-};
++/* LOADING excludes competing writers. Never let a loader pin itself:
++ * its final context release may be the operation dropping the last app user.
++ */
++static int fpc_pin_receiver(struct fpc_load_receiver *rx, struct qseecom_tee *qtee,
++			    struct tee_context *loader, u32 epoch)
++{
++	struct qseecom_tee_supp *supp = &qtee->supp;
++	struct tee_context *ctx;
++
++	guard(mutex)(&supp->mutex);
++	ctx = supp->recv_ctx;
++	if (!ctx || ctx == loader || supp->epoch != epoch || !supp->users)
++		return -ENOTCONN;
++	if (!tee_device_get(ctx->teedev))
++		return -ENODEV;
++	teedev_ctx_get(ctx);
++	*rx = (struct fpc_load_receiver){ .qtee = qtee, .ctx = ctx, .epoch = epoch };
++	return 0;
++}
++
++/* No SCM, owner or supplicant mutex held. Final put can call ->release. */
++static void fpc_unpin_receiver(struct fpc_load_receiver *rx)
++{
++	struct tee_context *ctx = rx->ctx;
++	struct tee_device *dev = ctx->teedev;
++
++	*rx = (struct fpc_load_receiver){};
++	teedev_ctx_put(ctx);
++	tee_device_put(dev);
++}
+ 
+ /* Called with the SCM lock held. Never acquire fpc_owner_lock here. */
+@@ -464,8 +501,9 @@ static bool fpc_load_receiver_ready(void *data)
+ }
+ 
+-static int fpc_app_load(struct qseecom_tee *qtee, void *image, size_t mdt,
++static int fpc_app_load(struct qseecom_tee *qtee, struct tee_context *loader,
++			void *image, size_t mdt,
+ 			size_t size, u32 *id, u32 *gen)
+ {
+-	struct fpc_load_receiver receiver = { .qtee = qtee };
++	struct fpc_load_receiver *receiver = &fpc_owner.receiver;
+ 	long ready;
+ 	u32 epoch;
+@@ -502,14 +540,12 @@ static int fpc_app_load(struct qseecom_tee *qtee, void *image, size_t mdt,
+ 	mutex_unlock(&fpc_owner_lock);
+ 
+-	/* Recheck the receiver just before serialized lookup and START. */
+-	if (epoch != fpc_receiver_epoch(qtee)) {
+-		ret = -ENOTCONN;
+-		mutex_lock(&fpc_owner_lock);
+-		fpc_owner.phase = FPC_BLOCKED;
+-		goto out;
++	/* SCM retains the stable receiver cookie until confirmed retirement. */
++	ret = fpc_pin_receiver(receiver, qtee, loader, epoch);
++	if (!ret) {
++		ret = qcom_scm_fpc_load_owned(image, mdt, size, id, gen,
++					      fpc_load_receiver_ready, receiver);
++		if (ret && !qcom_scm_fpc_trial_faulted())
++			fpc_unpin_receiver(receiver);
+ 	}
+-	receiver.epoch = epoch;
+-	ret = qcom_scm_fpc_load_owned(image, mdt, size, id, gen,
+-				      fpc_load_receiver_ready, &receiver);
+ 	mutex_lock(&fpc_owner_lock);
+ 	if (ret || !*id || !*gen) {
+@@ -600,4 +636,6 @@ static int fpc_app_put_locked(struct qseecom_tee *qtee, u32 id, u32 gen)
+ 
+ 	ret = qcom_scm_fpc_stop_owned(id, gen);
++	if (!ret)
++		fpc_unpin_receiver(&fpc_owner.receiver);
+ 	mutex_lock(&fpc_owner_lock);
+ 	fpc_owner.device = NULL;
+@@ -1572,5 +1610,6 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
+ 		ret = len < 0 ? (int)len : -EIO;
+ 	else
+-		ret = fpc_app_load(qtee, aligned, mdt_len, img_len, &app_id, &app_gen);
++		ret = fpc_app_load(qtee, ctx, aligned, mdt_len, img_len,
++				   &app_id, &app_gen);
+ 
+ 	qcom_tzmem_free(stage);
+diff --git a/drivers/firmware/qcom/qsee_lease.h b/drivers/firmware/qcom/qsee_lease.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca2b6d51fe6c79235f1fb1fe46ee3f4b4ce4e337
+--- /dev/null
++++ b/drivers/firmware/qcom/qsee_lease.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef QCOM_QSEE_LEASE_H
++#define QCOM_QSEE_LEASE_H
++
++/* The SCM transaction mutex protects this single local owner. */
++struct qsee_lease {
++	u32 id;
++	u32 generation;
++	bool (*ready)(void *);
++	void *receiver;
++};
++
++static inline int qsee_lease_check(const struct qsee_lease *lease,
++				   u32 id, u32 generation)
++{
++	if (!generation)
++		return id && lease->id == id ? -EPERM : 0;
++	if (!id || lease->id != id || lease->generation != generation)
++		return -ESTALE;
++	if (lease->ready && !lease->ready(lease->receiver))
++		return -ENOTCONN;
++	return 0;
++}
++
++static inline bool qsee_span32(u64 start, u64 length)
++{
++	return start && length && length <= U32_MAX &&
++	       start <= U32_MAX - (length - 1);
++}
++
++static inline bool qsee_disjoint32(u64 a, u64 len_a, u64 b, u64 len_b)
++{
++	return qsee_span32(a, len_a) && qsee_span32(b, len_b) &&
++	       (a + len_a <= b || b + len_b <= a);
++}
++
++#endif
