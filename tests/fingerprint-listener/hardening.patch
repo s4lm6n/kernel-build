@@ -1,0 +1,445 @@
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index c5d8b08..8b76145 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2233,7 +2233,7 @@ static int qsee_lookup(const char *app_name, u32 *app_id, bool *miss)
+ 	if (res.resp_type != QSEECOM_SCM_RES_APP_ID)
+ 		return -EINVAL;
+ 
+-	if (miss && (!res.data || res.data > U32_MAX))
++	if (res.data > U32_MAX || (miss && !res.data))
+ 		return -EPROTO;
+ 	*app_id = res.data;
+ 	return 0;
+@@ -2647,14 +2647,18 @@ int qcom_scm_fpc_stop_owned(u32 app_id, u32 generation)
+ 		return -EINVAL;
+ 	/* FPC_STOPPING has closed admission. The mutex drains synchronous work. */
+ 	mutex_lock(&qcom_scm_qseecom_call_lock);
+-	ret = qsee_local_gate(true);
+-	if (ret)
++	if (qsee_owner.id != app_id || qsee_owner.generation != generation) {
++		ret = -ESTALE;
+ 		goto out;
+-	ret = qsee_lease_check(&qsee_owner, app_id, generation);
+-	if (ret == -ENOTCONN)
++	}
++	ret = qsee_local_gate(true);
++	if (!ret)
++		ret = qsee_lease_check(&qsee_owner, app_id, generation);
++	if (ret) {
++		/* A failed final stop must not reopen this generation to sends. */
+ 		qcom_scm_qseecom_quarantined = true;
+-	if (ret)
+ 		goto out;
++	}
+ 	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+ 	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+ 	desc.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN;
+diff --git a/drivers/firmware/qcom/qcom_tzmem.c b/drivers/firmware/qcom/qcom_tzmem.c
+index 57abc06..1bb71f8 100644
+--- a/drivers/firmware/qcom/qcom_tzmem.c
++++ b/drivers/firmware/qcom/qcom_tzmem.c
+@@ -33,6 +33,9 @@ struct qcom_tzmem_area {
+ };
+ 
+ struct qcom_tzmem_pool {
++	struct list_head live;
++	unsigned int allocating;
++	bool closing;
+ 	struct gen_pool *genpool;
+ 	struct list_head areas;
+ 	enum qcom_tzmem_policy policy;
+@@ -50,6 +53,7 @@ struct qcom_tzmem_chunk {
+ };
+ 
+ static struct device *qcom_tzmem_dev;
++static LIST_HEAD(qcom_tzmem_live);
+ static RADIX_TREE(qcom_tzmem_chunks, GFP_ATOMIC);
+ static DEFINE_SPINLOCK(qcom_tzmem_chunks_lock);
+ 
+@@ -292,10 +296,35 @@ qcom_tzmem_pool_new(const struct qcom_tzmem_pool_config *config)
+ 		}
+ 	}
+ 
++	scoped_guard(spinlock_irqsave, &qcom_tzmem_chunks_lock)
++		list_add(&pool->live, &qcom_tzmem_live);
+ 	return_ptr(pool);
+ }
+ EXPORT_SYMBOL_GPL(qcom_tzmem_pool_new);
+ 
++/* Match before dereferencing. Callers still own pool lifetime against ABA. */
++static bool qcom_tzmem_admit(struct qcom_tzmem_pool *pool, bool close)
++{
++	struct qcom_tzmem_pool *entry;
++
++	lockdep_assert_held(&qcom_tzmem_chunks_lock);
++	list_for_each_entry(entry, &qcom_tzmem_live, live) {
++		if (entry != pool)
++			continue;
++		if (close) {
++			list_del(&entry->live);
++			entry->closing = true;
++			/* An in-flight growth can sleep. Retain on invalid teardown. */
++			return !WARN_ON_ONCE(entry->allocating);
++		}
++		if (entry->allocating == UINT_MAX)
++			return false;
++		entry->allocating++;
++		return true;
++	}
++	return false;
++}
++
+ /**
+  * qcom_tzmem_pool_free() - Destroy a TZ memory pool and free all resources.
+  * @pool: Memory pool to free.
+@@ -319,6 +348,8 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
+ 		return;
+ 
+ 	scoped_guard(spinlock_irqsave, &qcom_tzmem_chunks_lock) {
++		if (!qcom_tzmem_admit(pool, true))
++			return;
+ 		radix_tree_for_each_slot(slot, &qcom_tzmem_chunks, &iter, 0) {
+ 			chunk = radix_tree_deref_slot_protected(slot,
+ 						&qcom_tzmem_chunks_lock);
+@@ -411,19 +442,7 @@ static bool qcom_tzmem_try_grow_pool(struct qcom_tzmem_pool *pool,
+ 	return !qcom_tzmem_pool_add_memory(pool, requested, gfp);
+ }
+ 
+-/**
+- * qcom_tzmem_alloc() - Allocate a memory chunk suitable for sharing with TZ.
+- * @pool: TZ memory pool from which to allocate memory.
+- * @size: Number of bytes to allocate.
+- * @gfp: GFP flags.
+- *
+- * Can be used in any context.
+- *
+- * Return:
+- * Address of the allocated buffer or NULL if no more memory can be allocated.
+- * The buffer must be released using qcom_tzmem_free().
+- */
+-void *qcom_tzmem_alloc(struct qcom_tzmem_pool *pool, size_t size, gfp_t gfp)
++static void *tzmem_alloc_admitted(struct qcom_tzmem_pool *pool, size_t size, gfp_t gfp)
+ {
+ 	size_t requested_size = size;
+ 	unsigned long vaddr;
+@@ -452,6 +471,10 @@ again:
+ 	chunk->owner = pool;
+ 
+ 	scoped_guard(spinlock_irqsave, &qcom_tzmem_chunks_lock) {
++		if (pool->closing) {
++			gen_pool_free(pool->genpool, vaddr, size);
++			return NULL;
++		}
+ 		ret = radix_tree_insert(&qcom_tzmem_chunks, vaddr, chunk);
+ 		if (ret) {
+ 			gen_pool_free(pool->genpool, vaddr, size);
+@@ -463,6 +486,31 @@ again:
+ 
+ 	return (void *)vaddr;
+ }
++/**
++ * qcom_tzmem_alloc() - Allocate a memory chunk suitable for sharing with TZ.
++ * @pool: TZ memory pool from which to allocate memory.
++ * @size: Number of bytes to allocate.
++ * @gfp: GFP flags.
++ *
++ * Can be used in any context.
++ *
++ * Return:
++ * Address of the allocated buffer or NULL if no more memory can be allocated.
++ * The buffer must be released using qcom_tzmem_free().
++ */
++void *qcom_tzmem_alloc(struct qcom_tzmem_pool *pool, size_t size, gfp_t gfp)
++{
++	void *buf;
++
++	scoped_guard(spinlock_irqsave, &qcom_tzmem_chunks_lock) {
++		if (!qcom_tzmem_admit(pool, false))
++			return NULL;
++	}
++	buf = tzmem_alloc_admitted(pool, size, gfp);
++	scoped_guard(spinlock_irqsave, &qcom_tzmem_chunks_lock)
++		pool->allocating--;
++	return buf;
++}
+ EXPORT_SYMBOL_GPL(qcom_tzmem_alloc);
+ 
+ /*
+@@ -508,6 +556,9 @@ void qcom_tzmem_free(void *vaddr)
+ 			return;
+ 		chunk = radix_tree_delete_item(&qcom_tzmem_chunks,
+ 					       (unsigned long)vaddr, NULL);
++		if (chunk)
++			gen_pool_free(chunk->owner->genpool, (unsigned long)vaddr,
++				      chunk->size);
+ 	}
+ 
+ 	if (!chunk) {
+@@ -516,9 +567,6 @@ void qcom_tzmem_free(void *vaddr)
+ 		return;
+ 	}
+ 
+-	scoped_guard(spinlock_irqsave, &chunk->owner->lock)
+-		gen_pool_free(chunk->owner->genpool, (unsigned long)vaddr,
+-			      chunk->size);
+ 	kfree(chunk);
+ }
+ EXPORT_SYMBOL_GPL(qcom_tzmem_free);
+@@ -558,7 +606,7 @@ int qcom_tzmem_pin_range(void *vaddr, size_t size, phys_addr_t *paddr,
+ 			continue;
+ 
+ 		offset = addr - iter.index;
+-		if (chunk->quarantined)
++		if (chunk->quarantined || chunk->owner->closing)
+ 			return -ESHUTDOWN;
+ 		if (size > chunk->requested_size - offset)
+ 			return -EINVAL;
+diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
+index 2b69a64..2f50113 100644
+--- a/drivers/firmware/qcom/qseecomtee.c
++++ b/drivers/firmware/qcom/qseecomtee.c
+@@ -89,6 +89,7 @@
+  * @req:      Request waiting to be picked up or answered, if any.
+  * @taken:    @req has been handed to a supplicant and is awaiting its answer.
+  * @pending:  A request is posted. Readable without @mutex, for the wait.
++ * @removing: No further receiver admission.
+  * @epoch: Receiver generation. Zero is never valid.
+  * @observed_gen: Last request generation seen by the diagnostic observer.
+  * @req_gen:  Bumped for every request posted.
+@@ -110,6 +111,7 @@ struct qseecom_tee_supp {
+ 	struct qseecom_tee_listener *req;
+ 	bool taken;
+ 	bool pending;
++	bool removing;
+ 	u32 epoch;
+ 	u32 req_gen;
+ 	u32 taken_gen;
+@@ -360,7 +362,7 @@ core_initcall(fpc_watch_init);
+ /* Protect recv_ctx lifetime with supp.mutex, then inspect its own list.
+  * No app/SCM operation is executed while holding either lock.
+  */
+-static u32 fpc_receiver_epoch(struct qseecom_tee *qtee)
++static u32 fpc_receiver_epoch(struct qseecom_tee *qtee, unsigned long identity)
+ {
+ 	struct qseecom_tee_supp *supp = &qtee->supp;
+ 	struct qseecom_tee_listener *l;
+@@ -368,7 +370,9 @@ static u32 fpc_receiver_epoch(struct qseecom_tee *qtee)
+ 	unsigned int mask = 0;
+ 
+ 	guard(mutex)(&supp->mutex);
+-	if (!supp->recv_ctx || !supp->users || supp->req_gen == U32_MAX)
++	if (supp->removing || !supp->recv_ctx || !supp->users ||
++	    (identity && identity != (unsigned long)supp->recv_ctx) ||
++	    supp->req_gen == U32_MAX)
+ 		return 0;
+ 	c = supp->recv_ctx->data;
+ 	scoped_guard(mutex, &c->mutex) {
+@@ -384,17 +388,18 @@ enum fpc_app_phase {
+ 
+ struct fpc_load_receiver {
+ 	struct qseecom_tee *qtee;
+-	struct tee_context *ctx;
++	unsigned long identity; /* Never dereference a retired context. */
+ 	u32 epoch;
+ };
+ 
++static DEFINE_MUTEX(fpc_receiver_lock);
+ static DEFINE_MUTEX(fpc_owner_lock);
+ static struct {
+ 	enum fpc_app_phase phase;
+ 	struct qseecom_tee *device;
+ 	struct tee_context *borrower;
+ 	struct fpc_load_receiver receiver;
+-	u32 id, generation, users, epoch;
++	u32 id, generation, users;
+ } fpc_owner;
+ 
+ /* Development image fingerprint only. QSEE must authenticate the image. */
+@@ -461,35 +466,29 @@ static bool fpc_listener_allowed(u32 id, size_t bytes)
+ 	return fpc_listener_bit(id, bytes) || fpc_time_only(id, bytes);
+ }
+ 
+-/* LOADING excludes competing writers. Never let a loader pin itself:
+- * its final context release may be the operation dropping the last app user.
+- */
+-static int fpc_pin_receiver(struct fpc_load_receiver *rx, struct qseecom_tee *qtee,
+-			    struct tee_context *loader, u32 epoch)
++/* Static cookie borrows qtee only until remove disconnects it. */
++static int fpc_bind_receiver(struct fpc_load_receiver *rx, struct qseecom_tee *qtee,
++			     struct tee_context *loader, u32 epoch)
+ {
+ 	struct qseecom_tee_supp *supp = &qtee->supp;
+ 	struct tee_context *ctx;
+ 
++	guard(mutex)(&fpc_receiver_lock);
+ 	guard(mutex)(&supp->mutex);
+ 	ctx = supp->recv_ctx;
+-	if (!ctx || ctx == loader || supp->epoch != epoch || !supp->users)
++	if (supp->removing || !ctx || ctx == loader || !epoch ||
++	    supp->epoch != epoch || !supp->users)
+ 		return -ENOTCONN;
+-	if (!tee_device_get(ctx->teedev))
+-		return -ENODEV;
+-	teedev_ctx_get(ctx);
+-	*rx = (struct fpc_load_receiver){ .qtee = qtee, .ctx = ctx, .epoch = epoch };
++	rx->qtee = qtee;
++	rx->identity = (unsigned long)ctx;
++	rx->epoch = epoch;
+ 	return 0;
+ }
+ 
+-/* No SCM, owner or supplicant mutex held. Final put can call ->release. */
+-static void fpc_unpin_receiver(struct fpc_load_receiver *rx)
++static void fpc_clear_receiver(struct fpc_load_receiver *rx)
+ {
+-	struct tee_context *ctx = rx->ctx;
+-	struct tee_device *dev = ctx->teedev;
+-
++	guard(mutex)(&fpc_receiver_lock);
+ 	*rx = (struct fpc_load_receiver){};
+-	teedev_ctx_put(ctx);
+-	tee_device_put(dev);
+ }
+ 
+ /* Called with the SCM lock held. Never acquire fpc_owner_lock here. */
+@@ -497,7 +496,9 @@ static bool fpc_load_receiver_ready(void *data)
+ {
+ 	const struct fpc_load_receiver *receiver = data;
+ 
+-	return receiver->epoch == fpc_receiver_epoch(receiver->qtee);
++	guard(mutex)(&fpc_receiver_lock);
++	return receiver->qtee && receiver->identity && receiver->epoch &&
++	       receiver->epoch == fpc_receiver_epoch(receiver->qtee, receiver->identity);
+ }
+ 
+ static int fpc_app_load(struct qseecom_tee *qtee, struct tee_context *loader,
+@@ -523,7 +524,7 @@ static int fpc_app_load(struct qseecom_tee *qtee, struct tee_context *loader,
+ 			READ_ONCE(qtee->supp.recv_ctx), msecs_to_jiffies(2000));
+ 	if (ready <= 0)
+ 		return ready ? (int)ready : -ETIMEDOUT;
+-	epoch = fpc_receiver_epoch(qtee);
++	epoch = fpc_receiver_epoch(qtee, 0);
+ 	if (!epoch)
+ 		return -ENOTCONN;
+ 
+@@ -540,12 +541,12 @@ static int fpc_app_load(struct qseecom_tee *qtee, struct tee_context *loader,
+ 	mutex_unlock(&fpc_owner_lock);
+ 
+ 	/* SCM retains the stable receiver cookie until confirmed retirement. */
+-	ret = fpc_pin_receiver(receiver, qtee, loader, epoch);
++	ret = fpc_bind_receiver(receiver, qtee, loader, epoch);
+ 	if (!ret) {
+ 		ret = qcom_scm_fpc_load_owned(image, mdt, size, id, gen,
+ 					      fpc_load_receiver_ready, receiver);
+ 		if (ret && !qcom_scm_fpc_trial_faulted())
+-			fpc_unpin_receiver(receiver);
++			fpc_clear_receiver(receiver);
+ 	}
+ 	mutex_lock(&fpc_owner_lock);
+ 	if (ret || !*id || !*gen) {
+@@ -553,14 +554,13 @@ static int fpc_app_load(struct qseecom_tee *qtee, struct tee_context *loader,
+ 		ret = ret ?: -EPROTO;
+ 		goto out;
+ 	}
+-	fpc_owner.epoch = epoch;
+ 	fpc_owner.device = qtee;
+ 	fpc_owner.id = *id;
+ 	fpc_owner.generation = *gen;
+ 	/* START succeeded. Preserve its identity if the receiver changed,
+ 	 * but never publish a session or retry an uncertain acquisition.
+ 	 */
+-	if (epoch != fpc_receiver_epoch(qtee)) {
++	if (!fpc_load_receiver_ready(receiver)) {
+ 		fpc_owner.device = NULL;
+ 		fpc_owner.users = 0;
+ 		fpc_owner.phase = FPC_BLOCKED;
+@@ -585,7 +585,7 @@ static int fpc_app_get(struct qseecom_tee *qtee, u32 *id, u32 *gen, bool invoke)
+ 
+ 	if (fpc_owner.phase != FPC_ACTIVE || fpc_owner.device != qtee)
+ 		return -ENOENT;
+-	if (!fpc_owner.epoch || fpc_owner.epoch != fpc_receiver_epoch(qtee))
++	if (!fpc_load_receiver_ready(&fpc_owner.receiver))
+ 		return -ENOTCONN;
+ 	if (invoke && (*id != fpc_owner.id || *gen != fpc_owner.generation))
+ 		return -ESTALE;
+@@ -636,7 +636,7 @@ static int fpc_app_put_locked(struct qseecom_tee *qtee, u32 id, u32 gen)
+ 
+ 	ret = qcom_scm_fpc_stop_owned(id, gen);
+ 	if (!ret)
+-		fpc_unpin_receiver(&fpc_owner.receiver);
++		fpc_clear_receiver(&fpc_owner.receiver);
+ 	mutex_lock(&fpc_owner_lock);
+ 	fpc_owner.device = NULL;
+ 	if (ret) {
+@@ -683,8 +683,7 @@ int fpc_tee_acquire(struct fpc_tee_lease *lease)
+ 	if (fpc_owner.phase != FPC_ACTIVE || !fpc_owner.device ||
+ 	    fpc_owner.device->teedev != ctx->teedev)
+ 		ret = -ENODEV;
+-	else if (!fpc_owner.epoch ||
+-		 fpc_owner.epoch != fpc_receiver_epoch(fpc_owner.device))
++	else if (!fpc_load_receiver_ready(&fpc_owner.receiver))
+ 		ret = -ENOTCONN;
+ 	else if (fpc_owner.borrower || fpc_owner.users != 1)
+ 		ret = -EBUSY;
+@@ -706,8 +705,8 @@ bool fpc_tee_connected(const struct fpc_tee_lease *lease)
+ 	guard(mutex)(&fpc_owner_lock);
+ 	return lease->ctx && fpc_owner.borrower == lease->ctx &&
+ 	       fpc_owner.phase == FPC_ACTIVE && fpc_owner.id == lease->id &&
+-	       fpc_owner.generation == lease->gen && fpc_owner.epoch &&
+-	       fpc_owner.epoch == fpc_receiver_epoch(fpc_owner.device);
++	       fpc_owner.generation == lease->gen &&
++	       fpc_load_receiver_ready(&fpc_owner.receiver);
+ }
+ 
+ int fpc_tee_release(struct fpc_tee_lease *lease, u32 id)
+@@ -1234,6 +1233,8 @@ static int qseecom_tee_supp_recv(struct tee_context *ctx, u32 *func,
+ 		return -EINVAL;
+ 
+ 	scoped_guard(mutex, &supp->mutex) {
++		if (supp->removing)
++			return -ENODEV;
+ 		if (!supp->recv_ctx) {
+ 			if (supp->req)
+ 				return -EBUSY;
+@@ -1998,7 +1999,7 @@ static int fpc84_register(struct tee_context *ctx,
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&s->mutex);
+-	if (s->recv_ctx || s->req)
++	if (s->removing || s->recv_ctx || s->req)
+ 		return -EBUSY;
+ 	if (s->req_gen == U32_MAX)
+ 		return -EOVERFLOW;
+@@ -2290,10 +2291,31 @@ err_free_pool:
+ 	return ret;
+ }
+ 
++static void fpc_disconnect(struct qseecom_tee *qtee)
++{
++	struct qseecom_tee_supp *supp = &qtee->supp;
++
++	scoped_guard(mutex, &fpc_receiver_lock) {
++		guard(mutex)(&supp->mutex);
++		supp->removing = true;
++		if (supp->recv_ctx) {
++			struct qseecom_tee_context *c = supp->recv_ctx->data;
++
++			if (supp->req == &c->fixture)
++				supp->req = NULL;
++			fpc_detach_receiver(supp, supp->recv_ctx);
++		}
++		if (fpc_owner.receiver.qtee == qtee)
++			fpc_owner.receiver.qtee = NULL;
++	}
++	wake_up_all(&supp->wq);
++}
++
+ static void qseecom_tee_remove(struct platform_device *pdev)
+ {
+ 	struct qseecom_tee *qtee = platform_get_drvdata(pdev);
+ 
++	fpc_disconnect(qtee);
+ 	tee_device_unregister(qtee->supp_teedev);
+ 	tee_device_unregister(qtee->teedev);
+ 	tee_shm_pool_free(qtee->pool);
