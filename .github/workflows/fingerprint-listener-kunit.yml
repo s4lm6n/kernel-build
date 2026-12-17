@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Isolated listener KUnit
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fingerprint-kunit-arm64
+  cancel-in-progress: false
+jobs:
+  listener:
+    if: github.repository == 's4lm6n/kernel-build' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      TESTS: ${{ github.workspace }}/tests/fingerprint-listener
+      GIT_TERMINAL_PROMPT: '0'
+      KBUILD_BUILD_USER: kunit
+      KBUILD_BUILD_HOST: arm64
+      KBUILD_BUILD_VERSION: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tests/fingerprint-listener/
+            /patches/fingerprint-dev.patch
+      - name: Validate inputs and prepare ephemeral ARM64 runner
+        run: |
+          set -euo pipefail
+          cd "$TESTS"
+          sha256sum -c SHA256SUMS
+          python3 test_report.py
+          test "$(uname -m)" = aarch64
+          test "$(nproc)" -ge 2
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'END { print $4 }')" -ge 8388608
+          awk '/^MemAvailable:/ { good = $2 >= 4194304 } END { exit !good }' /proc/meminfo
+          echo "WORK=$(mktemp -d "$RUNNER_TEMP/listener.XXXXXXXX")" >> "$GITHUB_ENV"
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev qemu-system-arm file python3
+          command -v qemu-system-aarch64 >/dev/null
+      - name: Reconstruct and verify pinned source
+        timeout-minutes: 6
+        run: bash "$TESTS/run.sh" stage
+      - name: Build isolated test image
+        timeout-minutes: 31
+        run: |
+          timeout --signal=KILL 1800s bash "$TESTS/run.sh" build
+      - name: Boot TCG and validate listener KTAP
+        timeout-minutes: 3
+        run: |
+          awk '/^MemAvailable:/ { good = $2 >= 3145728 } END { exit !good }' /proc/meminfo
+          bash "$TESTS/run.sh" exec
