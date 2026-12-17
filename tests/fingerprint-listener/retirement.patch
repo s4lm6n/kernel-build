@@ -1,0 +1,136 @@
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 8b76145..39583e1 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2744,14 +2744,17 @@ int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *liste
+ 	if (!listener)
+ 		return -EINVAL;
+ 	mutex_lock(&qcom_scm_qseecom_call_lock);
+-	ret = qsee_local_gate(false);
+-	if (ret)
+-		goto out;
+ 	slot = qsee_listener_slot(listener->id);
+ 	if (slot < 0 || qsee_local_listeners[slot] != listener) {
+ 		ret = -ENOENT;
+ 		goto out;
+ 	}
++	ret = qsee_local_gate(false);
++	if (ret) {
++		/* Even a denied DROP leaves the registered DMA range exposed. */
++		qcom_tzmem_quarantine(listener->sb);
++		goto out;
++	}
+ 	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+ 	desc.svc = QSEE_LISTENER_SVC;
+ 	desc.cmd = QSEE_LISTENER_DROP;
+diff --git a/drivers/firmware/qcom/qseecomtee.c b/drivers/firmware/qcom/qseecomtee.c
+index 2f50113..2a63b6a 100644
+--- a/drivers/firmware/qcom/qseecomtee.c
++++ b/drivers/firmware/qcom/qseecomtee.c
+@@ -146,6 +146,7 @@ struct qseecom_tee {
+  * struct qseecom_tee_listener - A listener service offered by a supplicant.
+  * @scm:  Registration held by the SCM layer.
+  * @node: Entry in the owning context's listener list.
++ * @active: Callback admission under supp.mutex, false until session publication.
+  * @registrant: Context that owns this listener.
+  * @shm:  The supplicant's buffer, which it mmaps. Requests are copied into it
+  *        and replies copied out of it. Referenced for as long as the listener
+@@ -162,6 +163,7 @@ struct qseecom_tee_listener {
+ 	struct list_head node;
+ 	struct tee_shm *shm;
+ 	struct tee_context *registrant;
++	bool active;
+ 	void *buf;
+ 	size_t len;
+ 	struct qseecom_tee *qtee;
+@@ -986,6 +988,8 @@ static int qseecom_tee_listener_service(struct qcom_scm_qseecom_listener *scm)
+ 		return QSEECOM_LISTENER_FAILURE;
+ 
+ 	scoped_guard(mutex, &supp->mutex) {
++		if (!listener->active || supp->removing)
++			return QSEECOM_LISTENER_FAILURE;
+ 		if (!supp->users || supp->recv_ctx != listener->registrant ||
+ 		    supp->req_gen == U32_MAX) {
+ 			dev_warn_once(qtee->dev,
+@@ -1062,8 +1066,21 @@ static int qseecom_tee_listener_service(struct qcom_scm_qseecom_listener *scm)
+ static int qseecom_tee_listener_release(struct qseecom_tee *qtee,
+ 					 struct qseecom_tee_listener *listener)
+ {
++	struct qseecom_tee_supp *supp = &qtee->supp;
+ 	int ret;
+ 
++	/* A reconnected receiver must never revive a retiring registration.
++	 * Wake a pending service before waiting on the SCM transaction mutex.
++	 */
++	scoped_guard(mutex, &supp->mutex) {
++		listener->active = false;
++		if (supp->req == listener && !supp->answered) {
++			supp->status = QSEECOM_LISTENER_FAILURE;
++			WRITE_ONCE(supp->pending, false);
++			WRITE_ONCE(supp->answered, true);
++		}
++	}
++	wake_up_all(&supp->wq);
+ 	ret = qcom_scm_qseecom_listener_unregister(&listener->scm);
+ 	if (ret) {
+ 		dev_err(qtee->dev,
+@@ -1668,6 +1685,30 @@ static int qseecom_listener_buffer(struct tee_context *ctx, struct qseecom_tee *
+ 	return 0;
+ }
+ 
++/* Existing file descriptors survive cdev deletion. Admit under the same
++ * lock as disconnect, then recheck before publishing an in-flight ADD.
++ */
++static int qseecom_listener_publish(struct qseecom_tee_context *ctxdata,
++				    struct qseecom_tee_listener *listener, u32 *session)
++{
++	struct qseecom_tee_supp *supp = &ctxdata->qtee->supp;
++	int ret;
++
++	guard(mutex)(&supp->mutex);
++	if (supp->removing)
++		return -ENODEV;
++	scoped_guard(mutex, &ctxdata->mutex)
++		list_add_tail(&listener->node, &ctxdata->listeners);
++	ret = qseecom_tee_session_add(ctxdata, 0, 0, listener, session);
++	if (ret) {
++		scoped_guard(mutex, &ctxdata->mutex)
++			list_del(&listener->node);
++		return ret;
++	}
++	listener->active = true;
++	return 0;
++}
++
+ /*
+  * Sessions on the privileged device are one of two things, told apart by the
+  * type of the first parameter:
+@@ -1729,6 +1770,11 @@ static int qseecom_tee_supp_open_session(struct tee_context *ctx,
+ 	if (IS_ERR(va))
+ 		return PTR_ERR(va);
+ 
++	scoped_guard(mutex, &qtee->supp.mutex) {
++		if (qtee->supp.removing)
++			return -ENODEV;
++	}
++
+ 	listener = kzalloc_obj(*listener);
+ 	if (!listener)
+ 		return -ENOMEM;
+@@ -1753,15 +1799,8 @@ static int qseecom_tee_supp_open_session(struct tee_context *ctx,
+ 		return ret;
+ 	}
+ 
+-	mutex_lock(&ctxdata->mutex);
+-	list_add_tail(&listener->node, &ctxdata->listeners);
+-	mutex_unlock(&ctxdata->mutex);
+-
+-	ret = qseecom_tee_session_add(ctxdata, 0, 0, listener, &arg->session);
++	ret = qseecom_listener_publish(ctxdata, listener, &arg->session);
+ 	if (ret) {
+-		mutex_lock(&ctxdata->mutex);
+-		list_del(&listener->node);
+-		mutex_unlock(&ctxdata->mutex);
+ 		qseecom_tee_listener_release(qtee, listener);
+ 		return ret;
+ 	}
