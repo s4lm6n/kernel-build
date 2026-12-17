@@ -2,8 +2,18 @@
 name: Isolated listener KUnit
 'on':
   workflow_dispatch:
+    inputs:
+      reuse_run_id:
+        description: 'Previous completed run ID with checked Image (same main commit); blank = build'
+        type: string
+        default: ''
+      trace_exceptions:
+        description: 'Optional capped QEMU exception/guest-error trace (may stop at cap)'
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: fingerprint-kunit-arm64
   cancel-in-progress: false
@@ -22,6 +32,8 @@ jobs:
       KBUILD_BUILD_HOST: arm64
       KBUILD_BUILD_VERSION: '1'
       PYTHONDONTWRITEBYTECODE: '1'
+      REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+      BOOT_TRACE: ${{ inputs.trace_exceptions }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -38,21 +50,70 @@ jobs:
           cd "$TESTS"
           sha256sum -c SHA256SUMS
           python3 test_report.py
+          python3 test_artifact.py
           test "$(uname -m)" = aarch64
           test "$(nproc)" -ge 2
           test "$(df -Pk "$RUNNER_TEMP" | awk 'END { print $4 }')" -ge 8388608
           awk '/^MemAvailable:/ { good = $2 >= 4194304 } END { exit !good }' /proc/meminfo
           echo "WORK=$(mktemp -d "$RUNNER_TEMP/listener.XXXXXXXX")" >> "$GITHUB_ENV"
           sudo apt-get -qq update
-          sudo apt-get -qq install -y --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev qemu-system-arm file python3
+          if [[ -z "$REUSE_RUN_ID" ]]; then
+            sudo apt-get -qq install -y --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev qemu-system-arm file python3
+          else
+            sudo apt-get -qq install -y --no-install-recommends qemu-system-arm file python3
+          fi
           command -v qemu-system-aarch64 >/dev/null
       - name: Reconstruct and verify pinned source
+        if: inputs.reuse_run_id == ''
         timeout-minutes: 6
         run: bash "$TESTS/run.sh" stage
       - name: Build isolated test image
+        if: inputs.reuse_run_id == ''
         timeout-minutes: 31
         run: |
           timeout --signal=KILL 1800s bash "$TESTS/run.sh" build
+      - name: Seal checked Image bundle
+        if: inputs.reuse_run_id == ''
+        timeout-minutes: 1
+        run: python3 "$TESTS/artifact.py" seal
+      - name: Upload checked Image bundle
+        if: inputs.reuse_run_id == ''
+        timeout-minutes: 3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: listener019-arm64-image-${{ github.run_attempt }}
+          path: |
+            ${{ env.WORK }}/image-bundle/Image
+            ${{ env.WORK }}/image-bundle/kernel.config
+            ${{ env.WORK }}/image-bundle/provenance.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
+          overwrite: false
+      - name: Select trusted previous checked Image
+        if: inputs.reuse_run_id != ''
+        id: select
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$TESTS/artifact.py" select
+      - name: Download selected Image bundle
+        if: inputs.reuse_run_id != ''
+        timeout-minutes: 3
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ steps.select.outputs.artifact_id }}
+          run-id: ${{ steps.select.outputs.run_id }}
+          repository: s4lm6n/kernel-build
+          github-token: ${{ github.token }}
+          path: ${{ env.WORK }}/image-bundle
+          merge-multiple: true
+      - name: Verify checked Image bundle before boot
+        timeout-minutes: 1
+        env:
+          PRODUCER_RUN_ID: ${{ steps.select.outputs.run_id || github.run_id }}
+          PRODUCER_RUN_ATTEMPT: ${{ steps.select.outputs.run_attempt || github.run_attempt }}
+        run: python3 "$TESTS/artifact.py" verify
       - name: Boot TCG and validate listener KTAP
         timeout-minutes: 3
         run: |

@@ -33,19 +33,31 @@ build)
     ;;
 exec)
     cd "$WORK"
+    test -s "$WORK/image-bundle/Image"
+    trace_args=()
+    case "${BOOT_TRACE:-false}" in
+        false) ;;
+        true) trace_args=(-d int,guest_errors -D "$WORK/qemu.trace") ;;
+        *) exit 2 ;;
+    esac
     rc=0
     (ulimit -f 8192; exec timeout --signal=KILL 120s qemu-system-aarch64 \
         -no-user-config -nodefaults -machine virt,gic-version=3 -accel tcg \
         -cpu max -smp 2 -m 2048 -display none -monitor none -serial stdio \
-        -nic none -no-reboot -kernel "$out/arch/arm64/boot/Image" \
-        -append 'console=ttyAMA0 console_msg_format=syslog loglevel=7 kunit.enable=1 kunit.filter_glob=listener019 kunit_shutdown=poweroff panic_on_warn=1 panic=1' \
+        -nic none -no-reboot "${trace_args[@]}" -kernel "$WORK/image-bundle/Image" \
+        -append 'earlycon=pl011,mmio32,0x09000000 console=ttyAMA0,115200n8 console_msg_format=syslog loglevel=7 kunit.enable=1 kunit.filter_glob=listener019 kunit_shutdown=poweroff panic_on_warn=1 panic=1' \
         </dev/null > "$WORK/guest.log" 2>&1) || rc=$?
     report=0
     timeout --signal=KILL 10s python3 "$TESTS/report.py" "$WORK/guest.log" >> "$GITHUB_STEP_SUMMARY" || report=$?
     diag=0
     timeout --signal=KILL 10s python3 "$TESTS/report.py" --diagnose "$WORK/guest.log" | tee -a "$GITHUB_STEP_SUMMARY" || diag=$?
-    printf 'VM status %d. Reporter status %d. Diagnostic status %d.\n' "$rc" "$report" "$diag" | tee -a "$GITHUB_STEP_SUMMARY"
+    trace=0
+    if [[ "${BOOT_TRACE:-false}" == true ]]; then
+        timeout --signal=KILL 10s python3 "$TESTS/report.py" --trace "$WORK/qemu.trace" | tee -a "$GITHUB_STEP_SUMMARY" || trace=$?
+    fi
+    printf 'VM status %d. Reporter status %d. Diagnostic status %d. Trace status %d.\n' "$rc" "$report" "$diag" "$trace" | tee -a "$GITHUB_STEP_SUMMARY"
     if (( rc == 0 && report == 0 && diag != 0 )); then exit "$diag"; fi
+    if (( rc == 0 && report == 0 && trace != 0 )); then exit "$trace"; fi
     if (( rc != 0 )); then exit "$rc"; fi
     exit "$report"
     ;;

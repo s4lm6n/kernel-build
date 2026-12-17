@@ -13,7 +13,7 @@ import report
 HERE = Path(__file__).resolve().parent
 GOOD = """<6>KernelAddressSanitizer initialized (generic)
 <6>Lock dependency validator: Copyright (c) 2006 Red Hat, Inc., Ingo Molnar
-<6>Kernel command line: console=ttyAMA0 console_msg_format=syslog loglevel=7 kunit.enable=1 kunit.filter_glob=listener019 kunit_shutdown=poweroff panic_on_warn=1 panic=1
+<6>Kernel command line: earlycon=pl011,mmio32,0x09000000 console=ttyAMA0,115200n8 console_msg_format=syslog loglevel=7 kunit.enable=1 kunit.filter_glob=listener019 kunit_shutdown=poweroff panic_on_warn=1 panic=1
 <6>KTAP version 1
 <6>1..1
 <6>    KTAP version 1
@@ -82,11 +82,12 @@ class Reporter(unittest.TestCase):
     def test_diagnostics(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"serial"
-            path.write_bytes(b"<6>Linux version guest-canary\n<6>ok 1 disconnect_add\n<3>BUG: KASAN: guest-canary\n")
+            path.write_bytes(b"<6>Linux version guest-canary\n<6>earlycon: guest-canary\n<6>ok 1 disconnect_add\n<3>BUG: KASAN: guest-canary\n")
             proc = subprocess.run(["python3", str(HERE/"report.py"), "--diagnose", str(path)],
                                   capture_output=True, timeout=5)
             self.assertEqual(proc.returncode, 0)
             self.assertIn(b"kernel banner", proc.stdout)
+            self.assertIn(b"early console", proc.stdout)
             self.assertIn(b"PASS disconnect_add", proc.stdout)
             self.assertIn(b"KASAN", proc.stdout)
             self.assertNotIn(b"guest-canary", proc.stdout+proc.stderr)
@@ -95,24 +96,67 @@ class Reporter(unittest.TestCase):
                                   capture_output=True, timeout=5)
             self.assertIn(b"milestones none", proc.stdout)
 
+    def test_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"trace"
+            path.write_bytes(b"Taking exception 5 [IRQ] guest-canary\n"
+                             b"Taking exception 4 [Data Abort] guest-canary\n")
+            proc = subprocess.run(["python3", str(HERE/"report.py"), "--trace", str(path)],
+                                  capture_output=True, timeout=5)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn(b"Trace: exceptions 2", proc.stdout)
+            self.assertIn(b"Trace: IRQ/FIQ 1", proc.stdout)
+            self.assertIn(b"Trace: abort 1", proc.stdout)
+            self.assertNotIn(b"guest-canary", proc.stdout+proc.stderr)
+            path.write_bytes(b"x"*report.LIMIT)
+            proc = subprocess.run(["python3", str(HERE/"report.py"), "--trace", str(path)],
+                                  capture_output=True, timeout=5)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(b"sample at cap True", proc.stdout)
+            path.unlink()
+            self.assertEqual(subprocess.run(["python3", str(HERE/"report.py"), "--trace", str(path)],
+                                             capture_output=True, timeout=5).returncode, 1)
+
     def test_wrapper(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for command in ("bash", "cat", "python3", "timeout", "tee"):
                 (root/command).symlink_to(shutil.which(command))
+            (root/"image-bundle").mkdir()
+            (root/"image-bundle"/"Image").write_bytes(b"stub")
             vm = root/"qemu-system-aarch64"
-            vm.write_text('#!/bin/sh\ncat sample\nexit "$STUB_STATUS"\n')
+            vm.write_text('''#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-D" ]; then
+        shift
+        printf '%s\\n' 'Taking exception 5 [IRQ] guest-canary' > "$1"
+    fi
+    shift
+done
+cat sample
+exit "$STUB_STATUS"
+''')
             vm.chmod(0o700)
             summary = root/"summary"
             for status, sample, want in [(0, GOOD, 0), (0, b"guest-canary\n", 1),
                                          (124, GOOD, 124), (137, GOOD, 137), (43, b"", 43)]:
                 (root/"sample").write_bytes(sample)
                 env = dict(os.environ, PATH=tmp, WORK=tmp,
-                           TESTS=str(HERE), GITHUB_STEP_SUMMARY=str(summary), STUB_STATUS=str(status))
+                           TESTS=str(HERE), GITHUB_STEP_SUMMARY=str(summary), STUB_STATUS=str(status), BOOT_TRACE="false")
                 proc = subprocess.run(["bash", str(HERE/"run.sh"), "exec"], env=env,
                                       capture_output=True, timeout=12)
                 self.assertEqual(proc.returncode, want, proc.stderr)
                 self.assertNotIn(b"guest-canary", proc.stdout+proc.stderr+summary.read_bytes())
+            (root/"sample").write_bytes(GOOD)
+            env.update(BOOT_TRACE="true", STUB_STATUS="0")
+            proc = subprocess.run(["bash", str(HERE/"run.sh"), "exec"], env=env,
+                                  capture_output=True, timeout=12)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(b"Trace: exceptions 1", proc.stdout)
+            self.assertNotIn(b"guest-canary", proc.stdout+proc.stderr+summary.read_bytes())
+            env["BOOT_TRACE"] = "arbitrary"
+            self.assertEqual(subprocess.run(["bash", str(HERE/"run.sh"), "exec"], env=env,
+                                             capture_output=True, timeout=12).returncode, 2)
 
 
 if __name__ == "__main__":

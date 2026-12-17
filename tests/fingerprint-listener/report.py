@@ -92,7 +92,7 @@ def diagnose(path):
         print("Diagnostic: serial unavailable")
         return 1
     print("Diagnostic: serial bytes sampled", len(data))
-    print("Diagnostic: sample capped", len(data) > LIMIT)
+    print("Diagnostic: sample at cap", len(data) >= LIMIT)
     lines = data[:LIMIT].decode("utf-8", errors="replace").splitlines()
     milestones = set()
     outcomes = []
@@ -100,7 +100,12 @@ def diagnose(path):
     for raw in lines:
         line = PREFIX.sub("", raw, count=1).strip()
         for name, pattern in (
+            ("kernel entry", r"^Booting Linux on physical CPU"),
             ("kernel banner", r"^Linux version "),
+            ("early console", r"^earlycon:|^printk:.*bootconsole.*enabled"),
+            ("console handoff", r"^printk:.*bootconsole.*disabled"),
+            ("PSCI", r"^psci:"),
+            ("architected timer", r"^arch_timer:"),
             ("command line", r"^Kernel command line:"),
             ("KASAN init", r"^KernelAddressSanitizer initialized"),
             ("lockdep init", r"^Lock dependency validator:"),
@@ -132,7 +137,39 @@ def diagnose(path):
     return 0
 
 
+def trace_diagnose(path):
+    """Optional TCG exception log: report only fixed counters, never raw trace."""
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(LIMIT + 1)
+    except OSError:
+        print("Trace: unavailable")
+        return 1
+    capped = len(data) >= LIMIT
+    lines = data[:LIMIT].decode("utf-8", errors="replace").splitlines()
+    counts = {"exceptions": 0, "IRQ/FIQ": 0, "abort": 0, "undefined": 0,
+              "trap": 0, "guest error indications": 0}
+    for line in lines:
+        if re.search(r"Taking exception", line, re.I):
+            counts["exceptions"] += 1
+            for label, pattern in (("IRQ/FIQ", r"\b(?:IRQ|FIQ)\b"),
+                                   ("abort", r"abort"), ("undefined", r"undefined"),
+                                   ("trap", r"trap")):
+                if re.search(pattern, line, re.I):
+                    counts[label] += 1
+        if re.search(r"guest error|invalid (?:read|write|access)|unimplemented", line, re.I):
+            counts["guest error indications"] += 1
+    print("Trace: bytes sampled", len(data))
+    print("Trace: sample at cap", capped)
+    for label, count in counts.items():
+        print("Trace:", label, count)
+    # A saturated trace is incomplete. VM/strict serial verdict still controls success.
+    return int(capped)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--diagnose":
         sys.exit(diagnose(Path(sys.argv[2])))
+    if len(sys.argv) == 3 and sys.argv[1] == "--trace":
+        sys.exit(trace_diagnose(Path(sys.argv[2])))
     sys.exit(main(Path(sys.argv[1])))
