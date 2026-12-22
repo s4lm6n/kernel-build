@@ -1,0 +1,78 @@
+/* SPDX-License-Identifier: MIT */
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include "../src/demo.h"
+enum { W = 1080, H = 2246 };
+static uint32_t fb[W * H];
+static unsigned char drawn[W * H];
+static int invalid;
+static void pixel(void *ctx, int x, int y, unsigned int rgb)
+{
+    (void)ctx;
+    if (x < 0 || x >= W || y < 0 || y >= H) {
+        invalid = 1;
+        return;
+    }
+    fb[y * W + x] = rgb;
+    drawn[y * W + x] = 1;
+}
+static int render(const char *const *titles, int count, int selected)
+{
+    memset(drawn, 0, sizeof(drawn));
+    if (boot_menu_render(W, H, titles, count, selected, pixel, NULL) || invalid)
+        return 1;
+    for (int i = 0; i < W * H; i++)
+        if (!drawn[i]) return 2;
+    int top = H * 15 / 100, step = H * 73 / 100 / BOOT_MENU_ROWS;
+    int row = selected % BOOT_MENU_ROWS;
+    if (fb[(top + row * step + 40) * W + W / 4] != 0xb7d4ff)
+        return 3;
+    if (row > 0 && fb[(top + (row - 1) * step + 40) * W + W / 4] != 0x263245)
+        return 4;
+    return 0;
+}
+static int save(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    fprintf(f, "P6\n%d %d\n255\n", W, H);
+    for (int i = 0; i < W * H; i++) {
+        fputc(fb[i] >> 16, f);
+        fputc(fb[i] >> 8, f);
+        fputc(fb[i], f);
+    }
+    return fclose(f) != 0;
+}
+int main(int argc, char **argv)
+{
+    const char *titles[] = {
+        "Boot", "Enable serial console gadget", "Enable USB mass storage",
+        "Reset device", "Touchscreen test", "Dump clocks", "Dump environment",
+        "Board info", "Dump bootargs", "Enable fastboot mode", "Drop to shell",
+        "LVGL display test", "Exit", "Text menu"
+    };
+    int count = sizeof(titles) / sizeof(titles[0]);
+    if (argc != 3) return 1;
+    if (boot_menu_move(count, 0, -1) != 0 ||
+        boot_menu_move(count, count - 1, 1) != count - 1 ||
+        boot_menu_move(count, 6, 1) != 7 ||
+        boot_menu_move(count, 7, -1) != 6 ||
+        boot_menu_move(count, count, -1) != -1 ||
+        boot_menu_render(W, H, titles, count, count, pixel, NULL) != -1)
+        return 2;
+    for (int i = 0; i < count; i++) {
+        int ret = render(titles, count, i);
+        if (ret) {
+            fprintf(stderr, "selection %d: %d\n", i, ret);
+            return 3;
+        }
+        if (i == 0 && save(argv[1])) return 4;
+        if (i == 7 && save(argv[2])) return 5;
+    }
+    const char *many[100];
+    for (int i = 0; i < 100; i++) many[i] = "Dynamic entry";
+    if (render(many, 100, 99) || render(many, 100, 0)) return 6;
+    puts("PASS: all 14 menu positions, both pages, boundary navigation, 100 entries and highlight");
+    return 0;
+}

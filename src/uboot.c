@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+
 #include <command.h>
+#include <cli.h>
+#include <menu.h>
 #include <console.h>
 #include <dm.h>
 #include <linux/delay.h>
@@ -7,6 +9,7 @@
 #include <stdio.h>
 #include <video.h>
 #include "lvgl-demo.h"
+#include "lvgl-uboot-menu.h"
 
 static void fb_pixel(void *ctx, int x, int y, unsigned int rgb)
 {
@@ -21,7 +24,7 @@ static void fb_pixel(void *ctx, int x, int y, unsigned int rgb)
         ((u32 *)p)[x] = rgb;
 }
 
-static int do_lvgl_demo(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
+static int get_framebuffer(struct udevice **vid, struct video_priv **fb)
 {
     struct udevice *dev;
     struct video_priv *priv;
@@ -43,6 +46,68 @@ static int do_lvgl_demo(struct cmd_tbl *cmdtp, int flag, int argc, char *const a
         priv->line_length % bytes || (ulong)priv->fb % bytes ||
         priv->fb_size <= 0 ||
         (u64)priv->line_length * priv->ysize > priv->fb_size)
+        return CMD_RET_FAILURE;
+    *vid = dev;
+    *fb = priv;
+    return 0;
+}
+
+static int sync_framebuffer(struct udevice *dev)
+{
+    int ret = video_sync_copy_all(dev);
+    return ret ? ret : video_sync(dev, true);
+}
+
+/* Negative return requests the original ANSI menu.  count includes Exit. */
+int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
+{
+    struct udevice *dev;
+    struct video_priv *priv;
+    struct cli_ch_state cch;
+    int selected = menu->active;
+    int count = menu->count + 1; /* additional Text menu entry */
+    int ret = -1;
+
+    if (get_framebuffer(&dev, &priv))
+        return -1;
+    cli_ch_init(&cch);
+    for (;;) {
+        if (boot_menu_render(priv->xsize, priv->ysize, titles, count,
+                             selected, fb_pixel, priv) ||
+            sync_framebuffer(dev))
+            break;
+        for (;;) {
+            enum bootmenu_key key = bootmenu_loop(menu, &cch);
+            int next;
+            if (key == BKEY_SELECT) {
+                ret = selected < menu->count ? selected : -1;
+                goto out;
+            }
+            if (key == BKEY_QUIT) {
+                ret = menu->count - 1; /* existing Exit/Quit semantics */
+                goto out;
+            }
+            if (key != BKEY_UP && key != BKEY_DOWN)
+                continue;
+            next = boot_menu_move(count, selected, key == BKEY_UP ? -1 : 1);
+            if (next >= 0 && next != selected) {
+                selected = next;
+                break;
+            }
+        }
+    }
+out:
+    video_clear(dev);
+    return ret;
+}
+
+static int do_lvgl_demo(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
+{
+    struct udevice *dev;
+    struct video_priv *priv;
+    int ret;
+
+    if (get_framebuffer(&dev, &priv))
         return CMD_RET_FAILURE;
     ret = boot_demo_render(priv->xsize, priv->ysize, fb_pixel, priv);
     if (ret)
