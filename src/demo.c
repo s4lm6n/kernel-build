@@ -186,9 +186,7 @@ int boot_menu_render(int width, int height, const char *const *titles,
     lv_obj_t *title = menu_label(screen, LV_SYMBOL_SETTINGS "  Boot Manager", heading, 0xf4f6ff, width - 32);
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, width / 24, height / 23);
     lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_LEFT, 0);
-    char status[64];
-    lv_snprintf(status, sizeof(status), "Poco F1  |  U-Boot     %d / %d", selected + 1, count);
-    lv_obj_t *page = menu_label(screen, status, small, 0xb8c3d6, width - 32);
+    lv_obj_t *page = menu_label(screen, "Poco F1  |  U-Boot", small, 0xb8c3d6, width - 32);
     lv_obj_align(page, LV_ALIGN_TOP_LEFT, width / 24, height / 11);
     lv_obj_set_style_text_align(page, LV_TEXT_ALIGN_LEFT, 0);
 
