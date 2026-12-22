@@ -41,7 +41,7 @@ grep -qxF 'bootmenu_11=LVGL display test=lvgl_demo' "$boot/board/qualcomm/qcom-p
     printf '\nbootmenu_11=LVGL display test=lvgl_demo\n' >> "$boot/board/qualcomm/qcom-phone.env"
 cd "$boot"
 make qcom_defconfig phone.config
-for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON; do
+for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON DM_I2C_GPIO; do
     grep -qx "CONFIG_${option}=y" .config
 done
 make -j"$(nproc)" DEVICE_TREE="$dt"
@@ -52,17 +52,25 @@ grep -q 'boot_demo_render' "$out/symbols.txt"
 grep -q 'lvgl_bootmenu_select' "$out/symbols.txt"
 grep -q 'boot_menu_render' "$out/symbols.txt"
 test -s "dts/upstream/src/arm64/$dt.dtb"
-touch_node=/soc@0/geniqup@ac0000/i2c@a98000/touchscreen@38
+touch_node=/touch-i2c/touchscreen@38
+dtb="dts/upstream/src/arm64/$dt.dtb"
+[[ $(fdtget -t s "$dtb" /aliases i2c14) == /touch-i2c ]]
+[[ $(fdtget -t s "$dtb" /soc@0/geniqup@ac0000/i2c@a98000 status) == disabled ]]
+[[ $(fdtget -t s "$dtb" /touch-i2c compatible) == i2c-gpio ]]
+read -r phandle pin flags <<< "$(fdtget -t u "$dtb" /touch-i2c sda-gpios)"
+[[ "$pin" == 33 && "$flags" == 0 ]]
+read -r phandle pin flags <<< "$(fdtget -t u "$dtb" /touch-i2c scl-gpios)"
+[[ "$pin" == 34 && "$flags" == 0 ]]
+grep -q i2c_gpio_xfer "$out/symbols.txt"
 [[ $(fdtget -t s "dts/upstream/src/arm64/$dt.dtb" "$touch_node" compatible) == "focaltech,ft8719 i2c-chip" ]]
 [[ $(fdtget -t x "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reg) == 38 ]]
 grep -qx 'bootcmd=run menucmd' board/qualcomm/qcom-phone.env
 grep -qx 'bootdelay=-2' board/qualcomm/qcom-phone.env
 read -r phandle pin flags <<< "$(fdtget -t u "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reset-gpios)"
 [[ "$pin" == 32 && "$flags" == 1 ]]
-grep -Fq '{"qup14", 2}' drivers/pinctrl/qcom/pinctrl-sdm845.c
 grep -q 'do_lvgl_touch_test' "$out/symbols.txt"
 grep -q 'ft8719_decode' "$out/symbols.txt"
-echo "PASS: default LVGL boot command and compiled FT8719 device tree" | tee "$out/touch-config.log"
+echo "PASS: default LVGL boot command and compiled FT8719 GPIO I2C device tree" | tee "$out/touch-config.log"
 # Verify the compiled DT, not only the source, carries GPIO6 + active-low/pull-up.
 read -r phandle pin flags <<< "$(fdtget -t u "dts/upstream/src/arm64/$dt.dtb" /gpio-keys/key-vol-up gpios)"
 [[ "$pin" == 6 && "$flags" == 17 ]]

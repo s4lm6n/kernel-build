@@ -72,8 +72,9 @@ static int ft8719_read(struct udevice *chip, int *x, int *y)
 {
     unsigned char report[FT8719_REPORT_SIZE];
     memset(report, 0xff, sizeof(report));
-    if (dm_i2c_read(chip, 0, report, sizeof(report)))
-        return -EIO;
+    int ret = dm_i2c_read(chip, 0, report, sizeof(report));
+    if (ret)
+        return ret < TOUCH_INVALID ? ret : -EIO;
     return ft8719_decode(report, x, y);
 }
 
@@ -81,7 +82,7 @@ static struct udevice *ft8719_open(char *hint, size_t len)
 {
     struct udevice *bus, *chip;
     struct gpio_desc reset;
-    const char *stage = "bus";
+    const char *stage = "GPIO bus";
     int x, y, ret;
     u8 id;
     const char *off = env_get("lvgl_touch");
@@ -96,9 +97,7 @@ static struct udevice *ft8719_open(char *hint, size_t len)
     ret = pinctrl_select_state(bus, "default");
     if (ret)
         goto fail;
-    /* Avoid i2c_get_chip_for_busnum: its zero-length address probe
-     * is not implemented as an address-only command by GENI.
-     */
+    /* Bind without a probe transfer: the touch controller may still be in reset. */
     stage = "chip";
     ret = i2c_get_chip(bus, 0x38, 1, &chip);
     if (ret)
@@ -128,14 +127,14 @@ static struct udevice *ft8719_open(char *hint, size_t len)
     printf("FT8719: chip ID register = %02x\n", id);
     stage = "report";
     ret = ft8719_read(chip, &x, &y);
-    if (ret == -EIO)
+    if (ret < TOUCH_INVALID)
         goto fail;
     if (id == 0xff || id == 0) {
         stage = "bad ID";
         ret = -EINVAL;
         goto fail;
     }
-    snprintf(hint, len, "Touch: %02x | Tap / Swipe", id);
+    snprintf(hint, len, "Touch GPIO: %02x | Tap / Swipe", id);
     return chip;
 fail:
     printf("FT8719: %s failed (%d)\n", stage, ret);
@@ -183,9 +182,9 @@ int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
                 int x = 0, y = 0, target = -1;
                 last_poll = get_timer(0);
                 int sample = ft8719_read(touch, &x, &y);
-                if (sample == -EIO) {
+                if (sample < TOUCH_INVALID) {
                     touch = NULL; /* hardware keys remain responsive */
-                    snprintf(touch_hint, sizeof(touch_hint), "Touch: polling error");
+                    snprintf(touch_hint, sizeof(touch_hint), "Touch: polling error %d", sample);
                     memset(&touch_state, 0, sizeof(touch_state));
                     break; /* redraw footer without touch hint */
                 }
@@ -242,8 +241,8 @@ static int do_lvgl_touch_test(struct cmd_tbl *cmdtp, int flag, int argc, char *c
     int old = -2, old_x = -1, old_y = -1;
     while (get_timer(start) < 10000 && !ctrlc()) {
         int x = 0, y = 0, sample = ft8719_read(chip, &x, &y);
-        if (sample == -EIO) {
-            printf("FT8719: polling error\n");
+        if (sample < TOUCH_INVALID) {
+            printf("FT8719: polling error %d\n", sample);
             mdelay(2000);
             return CMD_RET_FAILURE;
         }

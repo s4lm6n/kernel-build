@@ -19,36 +19,62 @@ assert text.count(old) == 1
 text = text.replace(old, "bootmenu_4=Touchscreen test=lvgl_touch_test")
 env.write_text(text)
 
+# The GENI I2C14 probe returned -ENXIO on the actual Poco F1. Use the
+# native U-Boot GPIO bitbang driver instead, on the same dedicated touch pins.
+# The original hardware I2C14 is disabled to avoid two masters on those pins.
+config = root / "board/qualcomm/phone.config"
+text = config.read_text()
+assert "CONFIG_DM_I2C_GPIO=y" not in text
+config.write_text(text + "\nCONFIG_DM_I2C_GPIO=y\n")
+
 dts = root / "dts/upstream/src/arm64/qcom/sdm845-xiaomi-beryllium-ebbg.dts"
 text = dts.read_text()
 assert "touchscreen@38" not in text
 text += """
-/* FT8719 wiring from the Beryllium EBBG Linux device tree.
- * The previous bootloader owns the shared display/touch rails.
- */
-&qupv3_id_1 {
-	status = "okay";
-};
+/ {
+	aliases {
+		i2c14 = &lvgl_touch_i2c;
+	};
 
-&i2c14 {
-	status = "okay";
-	clock-frequency = <100000>;
-
-	touchscreen@38 {
-		compatible = "focaltech,ft8719", "i2c-chip";
-		reg = <0x38>;
-		interrupts-extended = <&tlmm 31 IRQ_TYPE_EDGE_RISING>;
-		reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
+	lvgl_touch_i2c: touch-i2c {
+		compatible = "i2c-gpio";
+		lvgl,touch-bus;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		/* Driver emulates open drain by driving low or releasing to input. */
+		sda-gpios = <&tlmm 33 GPIO_ACTIVE_HIGH>;
+		scl-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+		clock-frequency = <50000>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&lvgl_ts_reset>;
-		iovcc-supply = <&vreg_l14a_1p8>;
-		vcc-supply = <&lab>;
-		touchscreen-size-x = <1080>;
-		touchscreen-size-y = <2246>;
+		pinctrl-0 = <&lvgl_touch_bus_pins>;
+
+		touchscreen@38 {
+			compatible = "focaltech,ft8719", "i2c-chip";
+			reg = <0x38>;
+			interrupts-extended = <&tlmm 31 IRQ_TYPE_EDGE_RISING>;
+			reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&lvgl_ts_reset>;
+			iovcc-supply = <&vreg_l14a_1p8>;
+			vcc-supply = <&lab>;
+			touchscreen-size-x = <1080>;
+			touchscreen-size-y = <2246>;
+		};
 	};
 };
 
+&i2c14 {
+	status = "disabled";
+};
+
 &tlmm {
+	lvgl_touch_bus_pins: lvgl-touch-bus-state {
+		pins = "gpio33", "gpio34";
+		function = "gpio";
+		bias-pull-up;
+		drive-strength = <2>;
+	};
+
 	lvgl_ts_reset: lvgl-ts-reset-state {
 		pins = "gpio32";
 		function = "gpio";
@@ -57,45 +83,97 @@ text += """
 """
 dts.write_text(text)
 
-# The upstream GENI driver has bounded read/write waits but an unbounded abort.
-# Make an unavailable touch controller incapable of trapping the menu there.
-i2c = root / "drivers/i2c/geni_i2c.c"
-text = i2c.read_text()
-old = """			u32 status;
-
-			writel(M_GENI_CMD_ABORT, geni->base + SE_GENI_M_CMD_CTRL_REG);
-
-			/* Wait until Abort has finished */
-			do {
-				status = readl(geni->base + SE_GENI_M_IRQ_STATUS);
-			} while ((status & M_CMD_ABORT_EN) == 0);"""
-new = """			u32 status;
-			ulong start = get_timer(0);
-
-			writel(M_GENI_CMD_ABORT, geni->base + SE_GENI_M_CMD_CTRL_REG);
-			/* A non-responsive I2C device must not trap the boot menu. */
-			do {
-				status = readl(geni->base + SE_GENI_M_IRQ_STATUS);
-				if (get_timer(start) >= I2C_TIMEOUT_MS)
-					return -ETIMEDOUT;
-				udelay(1);
-			} while ((status & M_CMD_ABORT_EN) == 0);"""
+# Read only the TLMM input bit: a stale high output latch must not fake an
+# ACK or a released open-drain line. Preserve existing special pin handling.
+gpio = root / "drivers/gpio/msm_gpio.c"
+text = gpio.read_text()
+old = "return !!(readl(priv->base + GPIO_IN_OUT_REG(dev, gpio)) >> GPIO_IN);"
 assert text.count(old) == 1
-text = text.replace(old, new)
-# Never report success if the controller signalled DONE before reading all bytes.
-old = "if (status & M_CMD_DONE_EN)\n\t\t\treturn 0;"
-assert text.count(old) == 2
-text = text.replace(old, "if (status & M_CMD_DONE_EN)\n\t\t\treturn cur_xfer == msg->len ? 0 : -EIO;")
-i2c.write_text(text)
+gpio.write_text(text.replace(old, "return (readl(priv->base + GPIO_IN_OUT_REG(dev, gpio)) >> GPIO_IN) & 1;"))
 
-# Linux SDM845 pinctrl PINGROUP(31..34): qup11 = mux 1, qup14 = mux 2.
-# U-Boot's pinned SDM845 pinctrl previously only supported qup9 and gpio.
-pin = root / "drivers/pinctrl/qcom/pinctrl-sdm845.c"
-text = pin.read_text().replace("#include <dm.h>", "#include <dm.h>\n#include <linux/errno.h>")
-old = '\t{"gpio", 0},'
-assert text.count(old) == 1
-text = text.replace(old, old + '\n\t{"qup14", 2},')
-old = 'return msm_pinctrl_functions[selector].val;'
-assert text.count(old) == 1
-text = text.replace(old, 'if (msm_pinctrl_functions[selector].val == 2 && (pin < 31 || pin > 34))\n\t\treturn -EINVAL;\n\t' + old)
-pin.write_text(text)
+# Harden the pinned i2c-gpio driver against clock stretching forever or
+# interpreting a GPIO read error as data. A single timeout aborts the transfer,
+# and the lines are released (never actively driven high by our configuration).
+driver = root / "drivers/i2c/i2c-gpio.c"
+text = driver.read_text()
+
+def change(old, new):
+    global text
+    assert text.count(old) == 1, old
+    text = text.replace(old, new)
+
+change("int udelay;", "int udelay;\n\tint error;")
+change("return dm_gpio_get_value(sda);", """int ret;
+
+	if (bus->error)
+		return 1;
+	ret = dm_gpio_get_value(sda);
+	if (ret < 0) {
+		bus->error = ret;
+		return 1;
+	}
+	return ret;""")
+change("dm_gpio_clrset_flags(sda, GPIOD_MASK_DIR, flags);", """if (!bus->error)
+		bus->error = dm_gpio_clrset_flags(sda, GPIOD_MASK_DIR, flags);""")
+a = text.index("int count = 0;", text.index("static void i2c_gpio_scl_set("))
+b = text.index("\n}", a)
+text = text[:a] + """int count, value;
+
+	if (bus->error)
+		return;
+	bus->error = dm_gpio_clrset_flags(scl, GPIOD_MASK_DIR,
+					 bit ? GPIOD_IS_IN : GPIOD_IS_OUT);
+	if (bus->error || !bit)
+		return;
+
+	/* Bound a stuck SCL to 2 ms, once per transaction. */
+	for (count = 0; count < 2000; count++) {
+		value = dm_gpio_get_value(scl);
+		if (value > 0)
+			return;
+		if (value < 0) {
+			bus->error = value;
+			return;
+		}
+		udelay(1);
+	}
+	bus->error = -ETIMEDOUT;""" + text[b:]
+change("dm_gpio_clrset_flags(scl, GPIOD_MASK_DIR, flags);", """if (!bus->error)
+		bus->error = dm_gpio_clrset_flags(scl, GPIOD_MASK_DIR, flags);""")
+change("while (len-- > 0) {\n\t\tif (i2c_gpio_write_byte", "while (len-- > 0 && !bus->error) {\n\t\tif (i2c_gpio_write_byte")
+change("while (len-- > 0)\n\t\t*buffer++", "while (len-- > 0 && !bus->error)\n\t\t*buffer++")
+change("static int i2c_gpio_xfer(", """static int i2c_gpio_finish(struct i2c_gpio_bus *bus, int ret)
+{
+	if (ret && !bus->error)
+		i2c_gpio_send_stop(bus, bus->udelay);
+	if (ret || bus->error) {
+		if (bus->error)
+			ret = bus->error;
+		dm_gpio_clrset_flags(&bus->gpios[PIN_SDA], GPIOD_MASK_DIR, GPIOD_IS_IN);
+		dm_gpio_clrset_flags(&bus->gpios[PIN_SCL], GPIOD_MASK_DIR, GPIOD_IS_IN);
+	}
+	return ret;
+}
+
+static int i2c_gpio_xfer(""")
+change("for (; nmsgs > 0; nmsgs--, msg++) {", "bus->error = 0;\n\tfor (; nmsgs > 0; nmsgs--, msg++) {")
+change("if (ret)\n\t\t\treturn -EREMOTEIO;\n\t}\n\n\treturn 0;", "if (ret || bus->error)\n\t\t\treturn i2c_gpio_finish(bus, -EREMOTEIO);\n\t}\n\n\treturn 0;")
+change("i2c_gpio_send_start(bus, delay);\n\tret = i2c_gpio_write_byte", "bus->error = 0;\n\ti2c_gpio_send_start(bus, delay);\n\tret = i2c_gpio_write_byte")
+change("return ret;\n}\n\nstatic int i2c_gpio_set_bus_speed", "return i2c_gpio_finish(bus, ret);\n}\n\nstatic int i2c_gpio_set_bus_speed")
+change("bus->udelay = 1000000 / (speed_hz << 2);\n\n\ti2c_gpio_send_reset(bus, bus->udelay);\n\n\treturn 0;", """if (!speed_hz || speed_hz > 250000)
+		return -EINVAL;
+	bus->udelay = 1000000 / (speed_hz << 2);
+	bus->error = 0;
+	/* The FT8719 may still be held in reset at bus probe. The first
+	 * register read will validate the bus after dedicated reset release.
+	 */
+	return 0;""")
+# Keep upstream bus recovery on speed setup, except FT8719 where reset happens
+# later. Avoid unused function and leave generic buses' normal reset semantics.
+change("return 0;\n}\n\nstatic int i2c_gpio_drv_probe", """if (!dev_read_bool(dev, "lvgl,touch-bus"))
+		i2c_gpio_send_reset(bus, bus->udelay);
+	return i2c_gpio_finish(bus, 0);
+}
+
+static int i2c_gpio_drv_probe""")
+driver.write_text(text)
