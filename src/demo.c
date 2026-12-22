@@ -110,7 +110,7 @@ static lv_obj_t *menu_label(lv_obj_t *parent, const char *name,
 }
 
 int boot_menu_render(int width, int height, const char *const *titles,
-                     int count, int selected, int touch_available, demo_pixel_fn pixel, void *ctx)
+                     int count, int selected, const char *touch_hint, demo_pixel_fn pixel, void *ctx)
 {
     static lv_disp_draw_buf_t buffer;
     static lv_disp_drv_t driver;
@@ -170,9 +170,14 @@ int boot_menu_render(int width, int height, const char *const *titles,
                                     width - 2 * margin - 32);
         lv_obj_center(label);
     }
-    lv_obj_t *footer = menu_label(screen, touch_available ? "Tap: Select   Swipe: Page" : "Volume: Move   Power: Select", small,
+    lv_obj_t *footer = menu_label(screen, touch_hint ? touch_hint : "Volume: Move   Power: Select", small,
                                  0xb8c3d6, width - 24);
     lv_obj_align(footer, LV_ALIGN_BOTTOM_MID, 0, -height / 24);
+    if (touch_hint) {
+        lv_obj_t *keys = menu_label(screen, "Volume: Move   Power: Select", small,
+                                    0xb8c3d6, width - 24);
+        lv_obj_align(keys, LV_ALIGN_BOTTOM_MID, 0, -height / 100);
+    }
     lv_refr_now(disp);
     lv_disp_remove(disp);
     lv_deinit();

@@ -53,10 +53,14 @@ grep -q 'lvgl_bootmenu_select' "$out/symbols.txt"
 grep -q 'boot_menu_render' "$out/symbols.txt"
 test -s "dts/upstream/src/arm64/$dt.dtb"
 touch_node=/soc@0/geniqup@ac0000/i2c@a98000/touchscreen@38
-[[ $(fdtget -t s "dts/upstream/src/arm64/$dt.dtb" "$touch_node" compatible) == focaltech,ft8719 ]]
+[[ $(fdtget -t s "dts/upstream/src/arm64/$dt.dtb" "$touch_node" compatible) == "focaltech,ft8719 i2c-chip" ]]
 [[ $(fdtget -t x "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reg) == 38 ]]
 grep -qx 'bootcmd=run menucmd' board/qualcomm/qcom-phone.env
 grep -qx 'bootdelay=-2' board/qualcomm/qcom-phone.env
+read -r phandle pin flags <<< "$(fdtget -t u "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reset-gpios)"
+[[ "$pin" == 32 && "$flags" == 1 ]]
+grep -Fq '{"qup14", 2}' drivers/pinctrl/qcom/pinctrl-sdm845.c
+grep -q 'do_lvgl_touch_test' "$out/symbols.txt"
 grep -q 'ft8719_decode' "$out/symbols.txt"
 echo "PASS: default LVGL boot command and compiled FT8719 device tree" | tee "$out/touch-config.log"
 # Verify the compiled DT, not only the source, carries GPIO6 + active-low/pull-up.

@@ -20,7 +20,7 @@ static void pixel(void *ctx, int x, int y, unsigned int rgb)
 static int render(const char *const *titles, int count, int selected)
 {
     memset(drawn, 0, sizeof(drawn));
-    if (boot_menu_render(W, H, titles, count, selected, 1, pixel, NULL) || invalid)
+    if (boot_menu_render(W, H, titles, count, selected, "Touch: 87 | Tap / Swipe", pixel, NULL) || invalid)
         return 1;
     for (int i = 0; i < W * H; i++)
         if (!drawn[i]) return 2;
@@ -59,7 +59,7 @@ int main(int argc, char **argv)
         boot_menu_move(count, 6, 1) != 7 ||
         boot_menu_move(count, 7, -1) != 6 ||
         boot_menu_move(count, count, -1) != -1 ||
-        boot_menu_render(W, H, titles, count, count, 1, pixel, NULL) != -1)
+        boot_menu_render(W, H, titles, count, count, NULL, pixel, NULL) != -1)
         return 2;
     for (int i = 0; i < count; i++) {
         int ret = render(titles, count, i);

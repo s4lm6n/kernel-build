@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <video.h>
 #include <i2c.h>
+#include <asm/gpio.h>
+#include <dm/pinctrl.h>
 #include <time.h>
 #include <u-boot/schedule.h>
 #include <linux/errno.h>
@@ -65,31 +67,80 @@ static int sync_framebuffer(struct udevice *dev)
     return ret ? ret : video_sync(dev, true);
 }
 
-/* FT8719 uses I2C14 address 0x38 on this EBBG-only build.  Do not
- * reconfigure display power or toggle reset while the bootloader splash is on.
- */
+/* Reset only the FT8719, never toggle the shared LAB panel rail. */
 static int ft8719_read(struct udevice *chip, int *x, int *y)
 {
     unsigned char report[FT8719_REPORT_SIZE];
     memset(report, 0xff, sizeof(report));
-    int ret = dm_i2c_read(chip, 0, report, sizeof(report));
-    if (ret)
+    if (dm_i2c_read(chip, 0, report, sizeof(report)))
         return -EIO;
     return ft8719_decode(report, x, y);
 }
 
-static struct udevice *ft8719_open(void)
+static struct udevice *ft8719_open(char *hint, size_t len)
 {
-    struct udevice *chip;
-    int x, y;
+    struct udevice *bus, *chip;
+    struct gpio_desc reset;
+    const char *stage = "bus";
+    int x, y, ret;
+    u8 id;
     const char *off = env_get("lvgl_touch");
-    if (off && !strcmp(off, "off"))
+    if (off && !strcmp(off, "off")) {
+        snprintf(hint, len, "Touch: disabled");
         return NULL;
-    if (i2c_get_chip_for_busnum(14, 0x38, 1, &chip))
-        return NULL;
-    if (ft8719_read(chip, &x, &y) == -EIO)
-        return NULL;
+    }
+    ret = uclass_get_device_by_seq(UCLASS_I2C, 14, &bus);
+    if (ret)
+        goto fail;
+    stage = "pins";
+    ret = pinctrl_select_state(bus, "default");
+    if (ret)
+        goto fail;
+    /* Avoid i2c_get_chip_for_busnum: its zero-length address probe
+     * is not implemented as an address-only command by GENI.
+     */
+    stage = "chip";
+    ret = i2c_get_chip(bus, 0x38, 1, &chip);
+    if (ret)
+        goto fail;
+    stage = "reset";
+    if (!dev_has_ofnode(chip)) {
+        ret = -ENODEV;
+        goto fail;
+    }
+    ret = pinctrl_select_state(chip, "default");
+    if (ret)
+        goto fail;
+    ret = gpio_request_by_name(chip, "reset-gpios", 0, &reset,
+                               GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
+    if (ret)
+        goto fail;
+    mdelay(10);
+    ret = dm_gpio_set_value(&reset, 0);
+    dm_gpio_free(chip, &reset);
+    if (ret)
+        goto fail;
+    mdelay(300);
+    stage = "ID read";
+    ret = dm_i2c_read(chip, 0xa3, &id, 1);
+    if (ret)
+        goto fail;
+    printf("FT8719: chip ID register = %02x\n", id);
+    stage = "report";
+    ret = ft8719_read(chip, &x, &y);
+    if (ret == -EIO)
+        goto fail;
+    if (id == 0xff || id == 0) {
+        stage = "bad ID";
+        ret = -EINVAL;
+        goto fail;
+    }
+    snprintf(hint, len, "Touch: %02x | Tap / Swipe", id);
     return chip;
+fail:
+    printf("FT8719: %s failed (%d)\n", stage, ret);
+    snprintf(hint, len, "Touch: %s error %d", stage, ret);
+    return NULL;
 }
 
 /* Negative return requests the original ANSI menu.  count includes Exit. */
@@ -104,14 +155,15 @@ int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
     struct boot_touch_state touch_state = {0};
     struct udevice *touch;
     ulong last_poll = 0;
+    char touch_hint[64];
 
     if (get_framebuffer(&dev, &priv))
         return -1;
-    touch = ft8719_open();
+    touch = ft8719_open(touch_hint, sizeof(touch_hint));
     cli_ch_init(&cch);
     for (;;) {
         if (boot_menu_render(priv->xsize, priv->ysize, titles, count,
-                             selected, touch != NULL, fb_pixel, priv) ||
+                             selected, touch_hint, fb_pixel, priv) ||
             sync_framebuffer(dev))
             break;
         for (;;) {
@@ -133,6 +185,7 @@ int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
                 int sample = ft8719_read(touch, &x, &y);
                 if (sample == -EIO) {
                     touch = NULL; /* hardware keys remain responsive */
+                    snprintf(touch_hint, sizeof(touch_hint), "Touch: polling error");
                     memset(&touch_state, 0, sizeof(touch_state));
                     break; /* redraw footer without touch hint */
                 }
@@ -173,6 +226,45 @@ out:
     video_clear(dev);
     return ret;
 }
+
+/* Read-only touch report test; no boot action is dispatched. */
+static int do_lvgl_touch_test(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
+{
+    char hint[64];
+    struct udevice *chip = ft8719_open(hint, sizeof(hint));
+    printf("%s\n", hint);
+    if (!chip) {
+        mdelay(3000);
+        return CMD_RET_FAILURE;
+    }
+    printf("Tap anywhere for 10 seconds; Ctrl-C exits.\n");
+    ulong start = get_timer(0);
+    int old = -2, old_x = -1, old_y = -1;
+    while (get_timer(start) < 10000 && !ctrlc()) {
+        int x = 0, y = 0, sample = ft8719_read(chip, &x, &y);
+        if (sample == -EIO) {
+            printf("FT8719: polling error\n");
+            mdelay(2000);
+            return CMD_RET_FAILURE;
+        }
+        if (sample != old || (sample == TOUCH_PRESS && (x != old_x || y != old_y))) {
+            if (sample == TOUCH_PRESS)
+                printf("FT8719: x=%d y=%d\n", x, y);
+            else
+                printf("FT8719: %s\n", sample == TOUCH_RELEASE ? "release" : "invalid");
+            old = sample;
+            old_x = x;
+            old_y = y;
+        }
+        schedule();
+        mdelay(50);
+    }
+    mdelay(1000);
+    return CMD_RET_SUCCESS;
+}
+
+U_BOOT_CMD(lvgl_touch_test, 1, 0, do_lvgl_touch_test,
+           "Test FT8719 coordinates for ten seconds", "");
 
 static int do_lvgl_demo(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 {
