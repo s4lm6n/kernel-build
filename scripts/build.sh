@@ -28,6 +28,7 @@ cp "$root/src/uboot.c" "$boot/cmd/lvgl-demo.c"
 cp "$root/src/demo.h" "$boot/cmd/lvgl-demo.h"
 cp "$root/src/uboot-menu.h" "$boot/cmd/lvgl-uboot-menu.h"
 python3 "$root/scripts/integrate-menu.py" "$boot"
+python3 "$root/scripts/enable-volume-up.py" "$boot"
 cp "$work/lvgl-objects/lvgl-demo-lib.o" "$boot/cmd/lvgl-demo-lib.o"
 grep -qxF 'obj-y += lvgl-demo.o lvgl-demo-lib.o' "$boot/cmd/Makefile" ||
     printf '\nobj-y += lvgl-demo.o lvgl-demo-lib.o\n' >> "$boot/cmd/Makefile"
@@ -36,6 +37,9 @@ grep -qxF 'bootmenu_11=LVGL display test=lvgl_demo' "$boot/board/qualcomm/qcom-p
     printf '\nbootmenu_11=LVGL display test=lvgl_demo\n' >> "$boot/board/qualcomm/qcom-phone.env"
 cd "$boot"
 make qcom_defconfig phone.config
+for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON; do
+    grep -qx "CONFIG_${option}=y" .config
+done
 make -j"$(nproc)" DEVICE_TREE="$dt"
 # Validate command registration and target blob before wrapping.
 nm u-boot > "$out/symbols.txt"
@@ -44,6 +48,13 @@ grep -q 'boot_demo_render' "$out/symbols.txt"
 grep -q 'lvgl_bootmenu_select' "$out/symbols.txt"
 grep -q 'boot_menu_render' "$out/symbols.txt"
 test -s "dts/upstream/src/arm64/$dt.dtb"
+# Verify the compiled DT, not only the source, carries GPIO6 + active-low/pull-up.
+read -r phandle pin flags <<< "$(fdtget -t u "dts/upstream/src/arm64/$dt.dtb" /gpio-keys/key-vol-up gpios)"
+[[ "$pin" == 6 && "$flags" == 17 ]]
+[[ $(fdtget -t u "dts/upstream/src/arm64/$dt.dtb" /gpio-keys/key-vol-up linux,code) == 115 ]]
+grep -q 'button_gpio_get_state' "$out/symbols.txt"
+grep -q 'qcom_gpio_set_flags' "$out/symbols.txt"
+echo "PASS: Volume Up GPIO binding, pull-up flag, keycode and linked drivers" | tee "$out/volume-up-test.log"
 gzip -n -c u-boot-nodtb.bin > "$work/u-boot-nodtb.bin.gz"
 cat "$work/u-boot-nodtb.bin.gz" "dts/upstream/src/arm64/$dt.dtb" > "$work/u-boot-dtb"
 image="$out/u-boot-xiaomi-beryllium-ebbg-lvgl-EXPERIMENTAL.img"

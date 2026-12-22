@@ -10,6 +10,12 @@ Stage 2: native graphical frontend for the pinned QcomLT U-Boot boot menu. Stage
 - Existing action dispatch, UEFI BootNext handling, Exit behavior and commands remain in upstream bootmenu.c. The optional explicit `bootmenu -e -1` uses upstream EFI BootOrder discovery (if enabled in the source configuration). Immediate and timed autoboot menus intentionally retain the original implementation. No persistent environment writes are made by the UI.
 - `lvgl_demo` remains available as a separate five-second display test.
 
+## Volume Up fix (Stage 2.1)
+
+The Beryllium device tree already defines Volume Up on PM8998 GPIO 6, active-low, while Volume Down and Power use the PON controller. The pinned phone config lacked `BUTTON_GPIO`. Enable it, carry the device tree's required pull-up through GPIO flags, and teach the pinned PMIC GPIO driver to honor explicit input pulls (no-pull behavior elsewhere remains unchanged). The native phone key remap converts Volume Up to Up. CI checks the compiled configuration, DTB GPIO6/flags/keycode and linked drivers. Physical key behavior still needs testing.
+
+From the U-Boot shell, `button list` should include "Volume Up". `button "Volume Up"` reports off when released and on when held; use the serial console if possible.
+
 ## Source and build
 - QcomLT U-Boot: [pinned 6fc40f2499b1a517487933d7d81a482f6dce7751](https://git.codelinaro.org/clo/qcomlt/u-boot/-/commit/6fc40f2499b1a517487933d7d81a482f6dce7751).
 - [Pocketblue release configuration](https://github.com/pocketblue/u-boot-builder/blob/main/.github/workflows/release.yml) and [image packaging](https://github.com/pocketblue/u-boot-builder/blob/main/build.sh): `qcom_defconfig phone.config`, EBBG DTB, gzip of u-boot-nodtb.bin followed by DTB, legacy Android boot image, 4096-byte pages, kernel offset 0x8000.
