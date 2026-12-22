@@ -24,11 +24,15 @@ gcc -no-pie -o "$work/render-test" "$root/tests/render.c" "$work/lvgl-objects/lv
 timeout 30 "$work/render-test" "$out/lvgl-demo.ppm" | tee "$out/render-test.log"
 gcc -no-pie -o "$work/menu-test" "$root/tests/menu.c" "$work/lvgl-objects/lvgl-demo-lib.o"
 timeout 60 "$work/menu-test" "$out/lvgl-menu-page1.ppm" "$out/lvgl-menu-page2.ppm" | tee "$out/menu-test.log"
+gcc -no-pie -o "$work/touch-test" "$root/tests/touch.c" "$work/lvgl-objects/lvgl-demo-lib.o"
+"$work/touch-test" | tee "$out/touch-test.log"
 cp "$root/src/uboot.c" "$boot/cmd/lvgl-demo.c"
+cp "$root/src/touch.h" "$boot/cmd/lvgl-touch.h"
 cp "$root/src/demo.h" "$boot/cmd/lvgl-demo.h"
 cp "$root/src/uboot-menu.h" "$boot/cmd/lvgl-uboot-menu.h"
 python3 "$root/scripts/integrate-menu.py" "$boot"
 python3 "$root/scripts/enable-volume-up.py" "$boot"
+python3 "$root/scripts/enable-touch.py" "$boot"
 cp "$work/lvgl-objects/lvgl-demo-lib.o" "$boot/cmd/lvgl-demo-lib.o"
 grep -qxF 'obj-y += lvgl-demo.o lvgl-demo-lib.o' "$boot/cmd/Makefile" ||
     printf '\nobj-y += lvgl-demo.o lvgl-demo-lib.o\n' >> "$boot/cmd/Makefile"
@@ -48,6 +52,13 @@ grep -q 'boot_demo_render' "$out/symbols.txt"
 grep -q 'lvgl_bootmenu_select' "$out/symbols.txt"
 grep -q 'boot_menu_render' "$out/symbols.txt"
 test -s "dts/upstream/src/arm64/$dt.dtb"
+touch_node=/soc@0/geniqup@ac0000/i2c@a98000/touchscreen@38
+[[ $(fdtget -t s "dts/upstream/src/arm64/$dt.dtb" "$touch_node" compatible) == focaltech,ft8719 ]]
+[[ $(fdtget -t x "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reg) == 38 ]]
+grep -qx 'bootcmd=run menucmd' board/qualcomm/qcom-phone.env
+grep -qx 'bootdelay=-2' board/qualcomm/qcom-phone.env
+grep -q 'ft8719_decode' "$out/symbols.txt"
+echo "PASS: default LVGL boot command and compiled FT8719 device tree" | tee "$out/touch-config.log"
 # Verify the compiled DT, not only the source, carries GPIO6 + active-low/pull-up.
 read -r phandle pin flags <<< "$(fdtget -t u "dts/upstream/src/arm64/$dt.dtb" /gpio-keys/key-vol-up gpios)"
 [[ "$pin" == 6 && "$flags" == 17 ]]

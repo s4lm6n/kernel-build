@@ -1,14 +1,18 @@
 # Poco F1 EBBG U-Boot LVGL boot menu
 
-Stage 2: native graphical frontend for the pinned QcomLT U-Boot boot menu. Stage 1 display rendering and return to the text menu were confirmed on the Poco F1 EBBG panel by the user.
+Stage 3: native graphical frontend with default menu startup and experimental FT8719 touch input for the pinned QcomLT U-Boot boot menu. Stage 1 display rendering and return to the text menu were confirmed on the Poco F1 EBBG panel by the user.
 
 ## Menu and controls
 
-- The normal phone menu (power-key entry runs `bootmenu -1`) uses LVGL automatically. The existing U-Boot menu generator supplies all titles and their real actions, including `bootmenu_0` onward (upstream's contiguous numbering rule), Exit, and the original Stage 1 display test.
-- Volume Up/Down (or terminal arrows) move selection; Power (or Enter) selects. The native U-Boot button-keyboard and bootmenu key parser are reused. Seven cards per page; moving selection past a page boundary reveals the next page. No touchscreen input is implemented yet.
+- The normal boot command now immediately runs `menucmd` (`bootdelay=-2`, `bootcmd=run menucmd`), so the LVGL menu appears without any button press. The original Boot card still executes `bootefi bootmgr; pause`. Existing custom/saved environments can override new defaults. The existing U-Boot menu generator supplies all titles and their real actions, including `bootmenu_0` onward (upstream's contiguous numbering rule), Exit, and the original Stage 1 display test.
+- Volume Up/Down (or terminal arrows) move selection; Power (or Enter) selects. The native U-Boot button-keyboard and bootmenu key parser are reused. Seven cards per page; moving selection past a page boundary reveals the next page. With FT8719 active, tap a card to select on release and swipe up/down to change pages. Keyboard input remains available.
 - The additional **Text menu** entry opens the same entries in the upstream ANSI menu. An unsupported display or rendering error automatically falls back to ANSI. To force text mode from a shell for this session: `setenv bootmenu_ui text; bootmenu -1`. To restore graphical mode: `setenv bootmenu_ui lvgl; bootmenu -1`.
-- Existing action dispatch, UEFI BootNext handling, Exit behavior and commands remain in upstream bootmenu.c. The optional explicit `bootmenu -e -1` uses upstream EFI BootOrder discovery (if enabled in the source configuration). Immediate and timed autoboot menus intentionally retain the original implementation. No persistent environment writes are made by the UI.
+- Existing action dispatch, UEFI BootNext handling, Exit behavior and commands remain in upstream bootmenu.c. The optional explicit `bootmenu -e -1` uses upstream EFI BootOrder discovery (if enabled in the source configuration). Explicit immediate and timed bootmenu invocations retain the original implementation; default boot command now opens an untimed graphical menu. No persistent environment writes are made by the UI.
 - `lvgl_demo` remains available as a separate five-second display test.
+
+## Default menu and FT8719 touch (Stage 3)
+
+The user confirmed FT8719 and working Volume Up. [Beryllium EBBG Linux DT](https://github.com/s4lm6n/linux-sdm845/blob/sdm845-magi/arch/arm64/boot/dts/qcom/sdm845-xiaomi-beryllium-ebbg.dts) identifies I2C14 (0x38), reset GPIO32, interrupt GPIO31 and native coordinates 1080x2246. The EBBG U-Boot DT now enables that I2C controller with the touch node. Touch reads normal FT8719 single-finger reports by polling, maps raw coordinates to the framebuffer, activates a card on release and uses vertical swipes for pagination. Multi-touch, malformed packets, held-on-entry touches and drags are ignored. No touch reset or panel regulator writes: this first implementation depends on rails and reset state inherited from the previous bootloader. I2C transaction abort is bounded; read failures disable touch and preserve physical key navigation. Use `setenv lvgl_touch off; bootmenu -1` to disable polling for the session if necessary. Existing text fallback is unchanged. On-screen shell keyboard is not part of this build.
 
 ## Volume Up fix (Stage 2.1)
 
@@ -24,4 +28,4 @@ From the U-Boot shell, `button list` should include "Volume Up". `button "Volume
 - The legacy header is packed with a dependency-free Python helper and checked for payload, SHA-1, offsets and alignment (Ubuntu mkbootimg had a missing gki module).
 
 ## Testing
-CI renders the Stage 1 demo twice and the Stage 2 menu at every selection position, including both pages, bounds, highlighted card colors, navigation boundary behavior and a 100-entry stress case. It then links the ARM64 U-Boot image and verifies its wrapper. Artifact includes the experimental image, DTB, PPM previews, logs, symbols, config and SHA256SUMS. UI rendering tests are not physical-button, real boot-action, or hardware validation. Stage 2 must be tested with a recoverable temporary boot procedure; do not permanently flash an unverified bootloader. No host or device is modified by CI.
+CI renders the Stage 1 demo twice and the Stage 2 menu at every selection position, including both pages, bounds, highlighted card colors, navigation boundary behavior and a 100-entry stress case, plus synthetic FT8719 report/gesture tests. It then links the ARM64 U-Boot image and verifies its wrapper. Artifact includes the experimental image, DTB, PPM previews, logs, symbols, config and SHA256SUMS. UI rendering tests are not physical-button, real boot-action, or hardware validation. Stage 2 must be tested with a recoverable temporary boot procedure; do not permanently flash an unverified bootloader. No host or device is modified by CI.

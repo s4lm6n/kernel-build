@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+
 #include <command.h>
+#include <env.h>
 #include <cli.h>
 #include <menu.h>
 #include <console.h>
@@ -8,6 +9,12 @@
 #include <linux/types.h>
 #include <stdio.h>
 #include <video.h>
+#include <i2c.h>
+#include <time.h>
+#include <u-boot/schedule.h>
+#include <linux/errno.h>
+#include <linux/string.h>
+#include "lvgl-touch.h"
 #include "lvgl-demo.h"
 #include "lvgl-uboot-menu.h"
 
@@ -58,6 +65,33 @@ static int sync_framebuffer(struct udevice *dev)
     return ret ? ret : video_sync(dev, true);
 }
 
+/* FT8719 uses I2C14 address 0x38 on this EBBG-only build.  Do not
+ * reconfigure display power or toggle reset while the bootloader splash is on.
+ */
+static int ft8719_read(struct udevice *chip, int *x, int *y)
+{
+    unsigned char report[FT8719_REPORT_SIZE];
+    memset(report, 0xff, sizeof(report));
+    int ret = dm_i2c_read(chip, 0, report, sizeof(report));
+    if (ret)
+        return -EIO;
+    return ft8719_decode(report, x, y);
+}
+
+static struct udevice *ft8719_open(void)
+{
+    struct udevice *chip;
+    int x, y;
+    const char *off = env_get("lvgl_touch");
+    if (off && !strcmp(off, "off"))
+        return NULL;
+    if (i2c_get_chip_for_busnum(14, 0x38, 1, &chip))
+        return NULL;
+    if (ft8719_read(chip, &x, &y) == -EIO)
+        return NULL;
+    return chip;
+}
+
 /* Negative return requests the original ANSI menu.  count includes Exit. */
 int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
 {
@@ -67,18 +101,53 @@ int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
     int selected = menu->active;
     int count = menu->count + 1; /* additional Text menu entry */
     int ret = -1;
+    struct boot_touch_state touch_state = {0};
+    struct udevice *touch;
+    ulong last_poll = 0;
 
     if (get_framebuffer(&dev, &priv))
         return -1;
+    touch = ft8719_open();
     cli_ch_init(&cch);
     for (;;) {
         if (boot_menu_render(priv->xsize, priv->ysize, titles, count,
-                             selected, fb_pixel, priv) ||
+                             selected, touch != NULL, fb_pixel, priv) ||
             sync_framebuffer(dev))
             break;
         for (;;) {
-            enum bootmenu_key key = bootmenu_loop(menu, &cch);
+            enum bootmenu_key key;
             int next;
+            schedule();
+            if (!touch) {
+                key = bootmenu_loop(menu, &cch);
+            } else {
+                int ch = cli_ch_process(&cch, 0);
+                if (!ch)
+                    ch = cli_ch_process(&cch, tstc() ? getchar() : -ETIMEDOUT);
+                key = bootmenu_conv_key(ch);
+            }
+
+            if (touch && get_timer(last_poll) >= 30) {
+                int x = 0, y = 0, target = -1;
+                last_poll = get_timer(0);
+                int sample = ft8719_read(touch, &x, &y);
+                if (sample == -EIO) {
+                    touch = NULL; /* hardware keys remain responsive */
+                    memset(&touch_state, 0, sizeof(touch_state));
+                    break; /* redraw footer without touch hint */
+                }
+                enum boot_touch_action action = boot_touch_update(&touch_state,
+                    priv->xsize, priv->ysize, count, selected, sample,
+                    x * priv->xsize / 1080, y * priv->ysize / 2246, &target);
+                if (action == TOUCH_SELECT) {
+                    ret = target < menu->count ? target : -1;
+                    goto out;
+                }
+                if (action == TOUCH_PAGE) {
+                    selected = target;
+                    break;
+                }
+            }
             if (key == BKEY_SELECT) {
                 ret = selected < menu->count ? selected : -1;
                 goto out;
@@ -87,13 +156,17 @@ int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
                 ret = menu->count - 1; /* existing Exit/Quit semantics */
                 goto out;
             }
-            if (key != BKEY_UP && key != BKEY_DOWN)
+            if (key != BKEY_UP && key != BKEY_DOWN) {
+                mdelay(10);
                 continue;
+            }
+            memset(&touch_state, 0, sizeof(touch_state));
             next = boot_menu_move(count, selected, key == BKEY_UP ? -1 : 1);
             if (next >= 0 && next != selected) {
                 selected = next;
                 break;
             }
+            mdelay(10);
         }
     }
 out:
