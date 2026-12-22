@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(realpath -m "${1:-$root/work}")
+out=$(realpath -m "${2:-$root/output}")
+uboot_ref=6fc40f2499b1a517487933d7d81a482f6dce7751
+lvgl_ref=74d0a816a440eea53e030c4f1af842a94f7ce3d3
+dt=qcom/sdm845-xiaomi-beryllium-ebbg
+mkdir -p "$work" "$out"
+[[ $(uname -m) == aarch64 ]] || { echo 'Run on a native ARM64 Linux build machine'; exit 1; }
+fetch() {
+    local url=$1 ref=$2 dir=$3
+    git init -q "$dir"
+    git -C "$dir" fetch --depth=1 "$url" "$ref"
+    git -C "$dir" checkout --detach FETCH_HEAD
+    [[ $(git -C "$dir" rev-parse HEAD) == "$ref" ]]
+}
+fetch https://git.codelinaro.org/clo/qcomlt/u-boot.git "$uboot_ref" "$work/u-boot"
+fetch https://github.com/lvgl/lvgl.git "$lvgl_ref" "$work/lvgl"
+boot="$work/u-boot"
+lvgl="$work/lvgl"
+bash "$root/scripts/compile-lvgl.sh" "$lvgl" "$work/lvgl-objects"
+gcc -no-pie -o "$work/render-test" "$root/tests/render.c" "$work/lvgl-objects/lvgl-demo-lib.o"
+timeout 30 "$work/render-test" "$out/lvgl-demo.ppm" | tee "$out/render-test.log"
+cp "$root/src/uboot.c" "$boot/cmd/lvgl-demo.c"
+cp "$root/src/demo.h" "$boot/cmd/lvgl-demo.h"
+cp "$work/lvgl-objects/lvgl-demo-lib.o" "$boot/cmd/lvgl-demo-lib.o"
+grep -qxF 'obj-y += lvgl-demo.o lvgl-demo-lib.o' "$boot/cmd/Makefile" ||
+    printf '\nobj-y += lvgl-demo.o lvgl-demo-lib.o\n' >> "$boot/cmd/Makefile"
+# Append a non-default menu entry; leave all original boot commands untouched.
+grep -qxF 'bootmenu_11=LVGL display test=lvgl_demo' "$boot/board/qualcomm/qcom-phone.env" ||
+    printf '\nbootmenu_11=LVGL display test=lvgl_demo\n' >> "$boot/board/qualcomm/qcom-phone.env"
+cd "$boot"
+make qcom_defconfig phone.config
+make -j"$(nproc)" DEVICE_TREE="$dt"
+# Validate command registration and target blob before wrapping.
+nm u-boot > "$out/symbols.txt"
+grep -q 'do_lvgl_demo' "$out/symbols.txt"
+grep -q 'boot_demo_render' "$out/symbols.txt"
+test -s "dts/upstream/src/arm64/$dt.dtb"
+gzip -n -c u-boot-nodtb.bin > "$work/u-boot-nodtb.bin.gz"
+cat "$work/u-boot-nodtb.bin.gz" "dts/upstream/src/arm64/$dt.dtb" > "$work/u-boot-dtb"
+image="$out/u-boot-xiaomi-beryllium-ebbg-lvgl-EXPERIMENTAL.img"
+mkbootimg --kernel "$work/u-boot-dtb" --pagesize 4096 --base 0x0 --kernel_offset 0x8000 -o "$image"
+cp "dts/upstream/src/arm64/$dt.dtb" "$out/"
+cp .config "$out/uboot-config.txt"
+printf 'U-Boot: %s\nLVGL: %s\nDevice tree: %s\n' "$uboot_ref" "$lvgl_ref" "$dt" > "$out/build-info.txt"
+(cd "$out"; sha256sum ./*.img ./*.dtb ./*.ppm > SHA256SUMS)
