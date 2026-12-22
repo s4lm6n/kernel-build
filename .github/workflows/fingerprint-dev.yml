@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 180
     env:
       ARCH: arm64
-      LOCALVERSION: '-sdm845-fpc'
+      LOCALVERSION: '-fpc'
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3G
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -55,9 +55,8 @@ jobs:
         working-directory: linux
         run: |
           make sdm845_magi_defconfig
-          # Keep a short package/release name; provenance still records the source SHA.
-          rm -f localversion-next
-          scripts/config --set-str LOCALVERSION ''
+          # Retain upstream localversion-next; avoid a duplicate SDM845 suffix.
+          scripts/config --set-str LOCALVERSION '-sdm845'
           scripts/config --disable LOCALVERSION_AUTO
           make olddefconfig
           grep -qx 'CONFIG_TEE=y' .config
@@ -67,8 +66,12 @@ jobs:
       - name: Record build provenance
         working-directory: linux
         run: |
-          VERSION=$(make -s kernelrelease)
-          [[ "$VERSION" == "$(make -s kernelversion)$LOCALVERSION" ]]
+          # Generate the release file explicitly before validating its contents.
+          make -s prepare
+          VERSION=$(cat include/config/kernel.release)
+          printf 'Generated kernel release: %s\n' "$VERSION"
+          [[ "$VERSION" == *-sdm845-fpc ]]
+          [[ "$VERSION" != *[[:space:]]* ]]
           echo "KERNEL_VERSION=$VERSION" >> "$GITHUB_ENV"
           git diff --binary HEAD -- > ../kernel-source.diff
           {
@@ -121,5 +124,7 @@ jobs:
             build-info.txt
             kernel-source.diff
             linux/.config
+            linux/include/config/kernel.release
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
