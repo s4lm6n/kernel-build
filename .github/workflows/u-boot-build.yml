@@ -15,7 +15,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex bc libssl-dev libgnutls28-dev uuid-dev libncurses-dev device-tree-compiler python3-dev python3-setuptools python3-pyelftools python3-cryptography python3-pycryptodome swig xxd mkbootimg
+          sudo apt-get install -y build-essential bison flex bc libssl-dev libgnutls28-dev uuid-dev libncurses-dev device-tree-compiler python3-dev python3-setuptools python3-pyelftools python3-cryptography python3-pycryptodome swig xxd
       - name: Render smoke test and build
         run: bash scripts/build.sh
       - name: Upload EBBG test image and render evidence
