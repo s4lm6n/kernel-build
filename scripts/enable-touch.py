@@ -176,4 +176,45 @@ change("return 0;\n}\n\nstatic int i2c_gpio_drv_probe", """if (!dev_read_bool(de
 }
 
 static int i2c_gpio_drv_probe""")
+# A stuck-low SDA falsely ACKs every address and produces ID 00. Check
+# idle state before every new transaction, and detect unexpected low SDA
+# while the master transmits a released/high bit. The repeated START remains
+# internal to write_data, so its preceding ACK is not mistaken for bus busy.
+change("udelay(2 * delay);\n}\n\nstatic int i2c_gpio_read_bit", """udelay(2 * delay);
+	if (bit && bus->get_sda && !bus->error && !bus->get_sda(bus))
+		bus->error = -EBUSY;
+}
+
+static int i2c_gpio_read_bit""")
+change("static int i2c_gpio_xfer(", """static int i2c_gpio_check_idle(struct i2c_gpio_bus *bus)
+{
+	bus->set_sda(bus, 1);
+	bus->set_scl(bus, 1);
+	udelay(bus->udelay);
+	if (bus->error)
+		return bus->error;
+	if (bus->get_sda && !bus->get_sda(bus)) {
+		/* Recovery clocks with SDA released; never drive either line high. */
+		i2c_gpio_send_reset(bus, bus->udelay);
+		if (!bus->error && !bus->get_sda(bus))
+			bus->error = -EBUSY;
+	}
+	return bus->error;
+}
+
+static int i2c_gpio_xfer(""")
+# Recovery pulses must be able to release a slave holding SDA low: bypass
+# arbitration test during recovery pulses, restore it before next transfer.
+change("i2c_gpio_send_reset(bus, bus->udelay);\n\t\tif (!bus->error", """int (*get_sda)(struct i2c_gpio_bus *) = bus->get_sda;
+
+		bus->get_sda = NULL;
+		i2c_gpio_send_reset(bus, bus->udelay);
+		bus->get_sda = get_sda;
+		if (!bus->error""")
+change("bus->error = 0;\n\tfor (; nmsgs", "bus->error = 0;\n\tif (dev_read_bool(dev, \"lvgl,touch-bus\") && i2c_gpio_check_idle(bus))\n\t\treturn i2c_gpio_finish(bus, bus->error);\n\tfor (; nmsgs")
+# Arbitration on a released bit applies only to real transfers. Generic
+# buses may rely on legacy recovery behavior; scope this check to touch.
+change("int error;", "int error;\n\tbool check_sda;")
+change("if (bit && bus->get_sda", "if (bus->check_sda && bit && bus->get_sda")
+change("bus->udelay = dev_read_u32_default(dev,", "bus->check_sda = dev_read_bool(dev, \"lvgl,touch-bus\");\n\tbus->udelay = dev_read_u32_default(dev,")
 driver.write_text(text)

@@ -84,7 +84,7 @@ static struct udevice *ft8719_open(char *hint, size_t len)
     struct gpio_desc reset;
     const char *stage = "GPIO bus";
     int x, y, ret;
-    u8 id;
+    u8 id = 0xff, fw = 0xff, vendor = 0xff;
     const char *off = env_get("lvgl_touch");
     if (off && !strcmp(off, "off")) {
         snprintf(hint, len, "Touch: disabled");
@@ -115,26 +115,56 @@ static struct udevice *ft8719_open(char *hint, size_t len)
     if (ret)
         goto fail;
     mdelay(10);
+    ret = dm_gpio_get_value(&reset);
+    if (ret != 1) {
+        /* Deassert even if pin readback fails. */
+        dm_gpio_set_value(&reset, 0);
+        dm_gpio_free(chip, &reset);
+        stage = "reset low";
+        ret = ret < 0 ? ret : -EIO;
+        goto fail;
+    }
     ret = dm_gpio_set_value(&reset, 0);
+    if (!ret) {
+        int value = dm_gpio_get_value(&reset);
+        if (value != 0) {
+            stage = "reset high";
+            ret = value < 0 ? value : -EIO;
+        }
+    }
     dm_gpio_free(chip, &reset);
     if (ret)
         goto fail;
-    mdelay(300);
+    mdelay(500);
     stage = "ID read";
     ret = dm_i2c_read(chip, 0xa3, &id, 1);
     if (ret)
         goto fail;
-    printf("FT8719: chip ID register = %02x\n", id);
+    /* Linux edt-ft5x06 does not require A3 to be populated. Some generic
+     * firmwares return zero or FF in identification registers. Read the
+     * two registers that Linux actually uses, but never treat zero ID
+     * alone as proof of a dead controller. Idle/arbitration checks in
+     * GPIO I2C rule out a stuck-low line falsely ACKing every address.
+     */
+    stage = "FW read";
+    ret = dm_i2c_read(chip, 0xa6, &fw, 1);
+    if (ret)
+        goto fail;
+    stage = "vendor read";
+    ret = dm_i2c_read(chip, 0xa8, &vendor, 1);
+    if (ret)
+        goto fail;
+    printf("FT8719: ID=%02x FW=%02x vendor=%02x\n", id, fw, vendor);
     stage = "report";
     ret = ft8719_read(chip, &x, &y);
     if (ret < TOUCH_INVALID)
         goto fail;
-    if (id == 0xff || id == 0) {
-        stage = "bad ID";
-        ret = -EINVAL;
-        goto fail;
+    if (ret == TOUCH_INVALID) {
+        snprintf(hint, len, "Touch: invalid report ID=%02x FW=%02x V=%02x", id, fw, vendor);
+        return NULL;
     }
-    snprintf(hint, len, "Touch GPIO: %02x | Tap / Swipe", id);
+    /* Menu actions still require a valid single contact and release. */
+    snprintf(hint, len, "Touch: ID=%02x FW=%02x V=%02x", id, fw, vendor);
     return chip;
 fail:
     printf("FT8719: %s failed (%d)\n", stage, ret);
@@ -240,13 +270,19 @@ static int do_lvgl_touch_test(struct cmd_tbl *cmdtp, int flag, int argc, char *c
     ulong start = get_timer(0);
     int old = -2, old_x = -1, old_y = -1;
     while (get_timer(start) < 10000 && !ctrlc()) {
-        int x = 0, y = 0, sample = ft8719_read(chip, &x, &y);
+        int x = 0, y = 0, sample;
+        unsigned char report[FT8719_REPORT_SIZE];
+        int rc = dm_i2c_read(chip, 0, report, sizeof(report));
+        sample = rc ? (rc < TOUCH_INVALID ? rc : -EIO) :
+                      ft8719_decode(report, &x, &y);
         if (sample < TOUCH_INVALID) {
             printf("FT8719: polling error %d\n", sample);
             mdelay(2000);
             return CMD_RET_FAILURE;
         }
         if (sample != old || (sample == TOUCH_PRESS && (x != old_x || y != old_y))) {
+            printf("Raw: %02x %02x %02x %02x %02x %02x %02x\n",
+                   report[0], report[1], report[2], report[3], report[4], report[5], report[6]);
             if (sample == TOUCH_PRESS)
                 printf("FT8719: x=%d y=%d\n", x, y);
             else
