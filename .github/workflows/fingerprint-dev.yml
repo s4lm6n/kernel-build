@@ -55,6 +55,11 @@ jobs:
         working-directory: linux
         run: |
           make sdm845_magi_defconfig
+          # Keep a short package/release name; provenance still records the source SHA.
+          rm -f localversion-next
+          scripts/config --set-str LOCALVERSION ''
+          scripts/config --disable LOCALVERSION_AUTO
+          make olddefconfig
           grep -qx 'CONFIG_TEE=y' .config
           grep -qx 'CONFIG_QCOM_QSEECOM=y' .config
           grep -Eq '^CONFIG_TEE_QSEECOM=(m|y)$' .config
@@ -63,7 +68,7 @@ jobs:
         working-directory: linux
         run: |
           VERSION=$(make -s kernelrelease)
-          [[ "$VERSION" == *"$LOCALVERSION"* ]]
+          [[ "$VERSION" == "$(make -s kernelversion)$LOCALVERSION" ]]
           echo "KERNEL_VERSION=$VERSION" >> "$GITHUB_ENV"
           git diff --binary HEAD -- > ../kernel-source.diff
           {
