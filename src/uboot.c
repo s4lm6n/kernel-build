@@ -20,6 +20,8 @@
 #include "lvgl-demo.h"
 #include "lvgl-uboot-menu.h"
 
+static int shell_active, shell_back_pending;
+
 static void fb_pixel(void *ctx, int x, int y, unsigned int rgb)
 {
     struct video_priv *priv = ctx;
@@ -186,7 +188,7 @@ int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
     ulong last_poll = 0;
     char touch_hint[64];
 
-    if (get_framebuffer(&dev, &priv))
+    if (shell_active || get_framebuffer(&dev, &priv))
         return -1;
     touch = ft8719_open(touch_hint, sizeof(touch_hint));
     cli_ch_init(&cch);
@@ -327,3 +329,224 @@ static int do_lvgl_demo(struct cmd_tbl *cmdtp, int flag, int argc, char *const a
 }
 
 U_BOOT_CMD(lvgl_demo, 1, 0, do_lvgl_demo, "Show LVGL display test for five seconds", "");
+
+/* Real U-Boot stdio endpoint. The existing native CLI reads the queued
+ * keyboard bytes; output goes to the graphical terminal and existing serial
+ * channels. No command is executed merely by touching a character key. */
+#include <stdio_dev.h>
+#include <iomux.h>
+#include <bootretry.h>
+#include "lvgl-shell.h"
+
+#define SHELL_DEV "lvgl-shell"
+#define CONSOLE_LIST_SIZE 256
+static struct shell_state shell_screen;
+static struct udevice *shell_video, *shell_chip;
+static struct video_priv *shell_fb;
+static struct stdio_dev *shell_stdio;
+static int shell_pending_pos, shell_pending_len;
+static char shell_pending[4];
+static int shell_full_dirty, shell_rendering, shell_leave;
+static ulong shell_last_poll, shell_last_draw;
+static char shell_old_console[MAX_FILES][CONSOLE_LIST_SIZE];
+static int shell_attached[MAX_FILES];
+
+static void shell_refresh(int force)
+{
+    if (!shell_active || shell_rendering ||
+        (!shell_full_dirty && !shell_screen.dirty))
+        return;
+    if (!force && get_timer(shell_last_draw) < 90)
+        return;
+    shell_rendering = 1;
+    int ret = 0;
+    if (shell_full_dirty)
+        ret = shell_render(&shell_screen, fb_pixel, shell_fb);
+    else
+        shell_render_text(&shell_screen, fb_pixel, shell_fb);
+    if (!ret)
+        ret = sync_framebuffer(shell_video);
+    shell_full_dirty = 0;
+    shell_last_draw = get_timer(0);
+    shell_rendering = 0;
+    if (ret) {
+        shell_leave = 1;
+        shell_pending[0] = 3;
+        shell_pending_len = 1;
+        shell_pending_pos = 0;
+    }
+}
+
+static void shell_stdio_putc(struct stdio_dev *dev, const char c)
+{
+    if (!shell_active || shell_rendering) return;
+    shell_feed(&shell_screen, c);
+    if (c == '\n') shell_refresh(0);
+}
+static void shell_stdio_puts(struct stdio_dev *dev, const char *s)
+{
+    if (!shell_active || shell_rendering) return;
+    while (*s) shell_feed(&shell_screen, *s++);
+    shell_refresh(0);
+}
+static void shell_request_leave(void)
+{
+    shell_leave = 1;
+    shell_pending[0] = 3; /* cancel the native line or interrupt active command */
+    shell_pending_pos = 0;
+    shell_pending_len = 1;
+}
+static int shell_stdio_tstc(struct stdio_dev *dev)
+{
+    if (!shell_active) return 0;
+    if (shell_pending_pos < shell_pending_len) return 1;
+    if (shell_chip && !shell_leave && get_timer(shell_last_poll) >= 30) {
+        int x=0,y=0;
+        shell_last_poll = get_timer(0);
+        int sample=ft8719_read(shell_chip,&x,&y);
+        if (sample < TOUCH_INVALID) {
+            shell_chip = NULL;
+            shell_request_leave(); /* don't trap the user if touch fails */
+        } else {
+            int code=shell_touch(&shell_screen,sample,
+                x*shell_fb->xsize/1080,y*shell_fb->ysize/2246);
+            if (code == SK_BACK)
+                shell_request_leave();
+            else if (code) {
+                int modifiers=shell_screen.ctrl | (shell_screen.alt<<1) |
+                     (shell_screen.shift<<2) | (shell_screen.symbols<<3);
+                shell_pending_len=shell_key_bytes(&shell_screen,code,shell_pending);
+                shell_pending_pos=0;
+                int next=shell_screen.ctrl | (shell_screen.alt<<1) |
+                     (shell_screen.shift<<2) | (shell_screen.symbols<<3);
+                if (modifiers != next) shell_full_dirty=1;
+            }
+        }
+    }
+    shell_refresh(0);
+    return shell_pending_pos < shell_pending_len;
+}
+static int shell_stdio_getc(struct stdio_dev *dev)
+{
+    return shell_pending_pos < shell_pending_len ?
+        (unsigned char)shell_pending[shell_pending_pos++] : 0;
+}
+static int shell_list_append(char *buf, const char *name)
+{
+    size_t len = strlen(buf), n = strlen(name);
+    if (len+n+2 > CONSOLE_LIST_SIZE) return -ENOSPC;
+    if (len) strcat(buf,",");
+    strcat(buf,name);
+    return 0;
+}
+/* Capture the actual mux lists instead of modifying the environment. Keep
+ * hardware/USB inputs and serial output; replace only vidconsole on screen. */
+static int shell_attach_console(void)
+{
+    char next[MAX_FILES][CONSOLE_LIST_SIZE] = {{0}};
+    memset(shell_old_console,0,sizeof(shell_old_console));
+    memset(shell_attached,0,sizeof(shell_attached));
+    for (int f=0;f<MAX_FILES;f++){
+        struct stdio_dev *dev;
+        int i;
+        if (shell_list_append(next[f],SHELL_DEV)) return -ENOSPC;
+        for_each_console_dev(i,f,dev) {
+            if (shell_list_append(shell_old_console[f],dev->name)) return -ENOSPC;
+            if (f!=stdin && !strncmp(dev->name,"vidconsole",10)) continue;
+            if (!strcmp(dev->name,SHELL_DEV)) continue;
+            if (shell_list_append(next[f],dev->name)) return -ENOSPC;
+        }
+        if (!shell_old_console[f][0]) return -ENODEV;
+    }
+    for (int f=0;f<MAX_FILES;f++){
+        /* iomux_doenv may update the list even on partial success. */
+        shell_attached[f]=1;
+        if (iomux_doenv(f,next[f])) return -EIO;
+        if (iomux_match_device(console_devices[f],cd_count[f],shell_stdio)==cd_count[f])
+            return -EIO;
+    }
+    return 0;
+}
+static void shell_detach_console(void)
+{
+    for (int f=0;f<MAX_FILES;f++)
+        if (shell_attached[f]) {
+            /* Original console list is known to work; use serial if it
+             * cannot be restored after an explicit console-changing command. */
+            if (iomux_doenv(f,shell_old_console[f]))
+                iomux_doenv(f,f==stdin?"serial,button-kbd":"serial,vidconsole");
+            shell_attached[f]=0;
+        }
+}
+int lvgl_shell_take_back(void)
+{
+    int ret=shell_back_pending;
+    shell_back_pending=0;
+    return ret;
+}
+static int do_lvgl_shell(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv[])
+{
+    char hint[64];
+    char line[CONFIG_SYS_CBSIZE+1];
+    if (shell_active) return CMD_RET_FAILURE;
+    if (get_framebuffer(&shell_video,&shell_fb)) goto text_fallback;
+    if (env_get("bootmenu_ui") && !strcmp(env_get("bootmenu_ui"),"text"))
+        goto text_fallback;
+    shell_chip=ft8719_open(hint,sizeof(hint));
+    if (!shell_chip) goto text_fallback;
+    if (!shell_stdio) {
+        struct stdio_dev d={0};
+        strcpy(d.name,SHELL_DEV);
+        d.flags=DEV_FLAGS_INPUT|DEV_FLAGS_OUTPUT;
+        d.tstc=shell_stdio_tstc;d.getc=shell_stdio_getc;
+        d.putc=shell_stdio_putc;d.puts=shell_stdio_puts;
+        if (stdio_register_dev(&d,&shell_stdio)) goto text_fallback;
+    }
+    shell_init(&shell_screen,shell_fb->xsize,shell_fb->ysize);
+    shell_pending_pos=shell_pending_len=0;
+    shell_leave=shell_rendering=0;
+    shell_full_dirty=1;
+    shell_last_poll=shell_last_draw=0;
+    shell_active=1;
+    if (shell_attach_console()) {
+        shell_active=0;
+        shell_detach_console();
+        goto text_fallback;
+    }
+    bootretry_dont_retry();
+    puts("U-Boot Shell\n");
+    shell_refresh(1);
+    while (!shell_leave) {
+        line[0]=0;
+        int n=cli_readline_into_buffer("=> ",line,0);
+        if (shell_leave || n==-2) break;
+        if (n<0) {puts("^C\n");continue;}
+        if (!n) continue; /* do not implicitly rerun destructive commands */
+        if (!strcmp(line,"exit")) break;
+        /* Uses U-Boot's real command parser, including env/EFI commands.
+         * After return redraw in case the command used the framebuffer. */
+        run_command(line,0);
+        shell_full_dirty=1;
+        shell_screen.scroll=0;
+        /* If a command explicitly changed console routing, exit rather
+         * than leaving an inaccessible touch shell at the next prompt. */
+        for (int f=0;f<MAX_FILES;f++)
+            if (iomux_match_device(console_devices[f],cd_count[f],shell_stdio)==cd_count[f])
+                shell_leave=1;
+        shell_refresh(1);
+    }
+    shell_active=0;
+    shell_pending_pos=shell_pending_len=0;
+    shell_detach_console();
+    bootretry_init_cmd_timeout();
+    bootretry_reset_cmd_timeout();
+    video_clear(shell_video);
+    shell_back_pending=1;
+    return CMD_RET_SUCCESS;
+text_fallback:
+    puts("LVGL shell unavailable; using native text console\n");
+    env_set("bootretry","-1"); /* original Drop to shell behavior */
+    bootretry_dont_retry();
+    return CMD_RET_SUCCESS;
+}
+U_BOOT_CMD(lvgl_shell,1,0,do_lvgl_shell,"Open U-Boot touch terminal","");

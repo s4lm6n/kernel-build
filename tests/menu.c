@@ -24,12 +24,13 @@ static int render(const char *const *titles, int count, int selected)
         return 1;
     for (int i = 0; i < W * H; i++)
         if (!drawn[i]) return 2;
-    int top = H * 15 / 100, step = H * 73 / 100 / BOOT_MENU_ROWS;
-    int row = selected % BOOT_MENU_ROWS;
-    if (fb[(top + row * step + 40) * W + W / 4] != 0xb7d4ff)
-        return 3;
-    if (row > 0 && fb[(top + (row - 1) * step + 40) * W + W / 4] != 0x263245)
-        return 4;
+    struct ui_rect r = boot_menu_rect(W,H,selected%BOOT_MENU_PAGE);
+    if(fb[(r.y+r.h/5)*W+r.x+r.w/2]!=0xb7d4ff)return 3;
+    int other=(selected%BOOT_MENU_PAGE)==0?1:0;
+    if (selected/BOOT_MENU_PAGE*BOOT_MENU_PAGE+other<count) {
+        r=boot_menu_rect(W,H,other);
+        if(fb[(r.y+r.h/5)*W+r.x+r.w/2]!=0x263245)return 4;
+    }
     return 0;
 }
 static int save(const char *path)
@@ -68,11 +69,11 @@ int main(int argc, char **argv)
             return 3;
         }
         if (i == 0 && save(argv[1])) return 4;
-        if (i == 7 && save(argv[2])) return 5;
+        if (i == 13 && save(argv[2])) return 5;
     }
     const char *many[100];
     for (int i = 0; i < 100; i++) many[i] = "Dynamic entry";
     if (render(many, 100, 99) || render(many, 100, 0)) return 6;
-    puts("PASS: all 14 menu positions, both pages, boundary navigation, 100 entries and highlight");
+    puts("PASS: all 14 menu positions, compact grid, boundary navigation, 100 entries and highlight");
     return 0;
 }

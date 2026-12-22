@@ -50,4 +50,10 @@ selected_entry:
 \tif (choice) {''')
 replace("\tmenu_destroy(menu);\n\tbootmenu_destroy(bootmenu);", "\tif (menu)\n\t\tmenu_destroy(menu);\n\tbootmenu_destroy(bootmenu);")
 replace("bootmenu, 2, 1, do_bootmenu,", "bootmenu, 3, 1, do_bootmenu,")
+replace("\tbootmenu_show(uefi, delay);\n\treturn 0;", """\tlvgl_shell_take_back();
+\tdo {
+\t\tbootmenu_show(uefi, delay);
+\t\tdelay = -1;
+\t} while (lvgl_shell_take_back());
+\treturn 0;""")
 path.write_text(s)

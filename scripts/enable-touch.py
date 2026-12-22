@@ -17,6 +17,9 @@ old = "bootmenu_4=Touchscreen test=run ts"
 assert text.count(old) == 1
 # Upstream test targets a different Synaptics controller, not EBBG.
 text = text.replace(old, "bootmenu_4=Touchscreen test=lvgl_touch_test")
+old = "bootmenu_10=Drop to shell=setenv bootretry -1"
+assert text.count(old) == 1
+text = text.replace(old, "bootmenu_10=Drop to shell=lvgl_shell")
 env.write_text(text)
 
 # The GENI I2C14 probe returned -ENXIO on the actual Poco F1. Use the

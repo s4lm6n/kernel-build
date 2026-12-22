@@ -26,9 +26,12 @@ gcc -no-pie -o "$work/menu-test" "$root/tests/menu.c" "$work/lvgl-objects/lvgl-d
 timeout 60 "$work/menu-test" "$out/lvgl-menu-page1.ppm" "$out/lvgl-menu-page2.ppm" | tee "$out/menu-test.log"
 gcc -no-pie -o "$work/touch-test" "$root/tests/touch.c" "$work/lvgl-objects/lvgl-demo-lib.o"
 "$work/touch-test" | tee "$out/touch-test.log"
+gcc -no-pie -o "$work/shell-test" "$root/tests/shell.c" "$work/lvgl-objects/lvgl-demo-lib.o"
+timeout 60 "$work/shell-test" "$out/lvgl-shell.ppm" | tee "$out/shell-test.log"
 cp "$root/src/uboot.c" "$boot/cmd/lvgl-demo.c"
 cp "$root/src/touch.h" "$boot/cmd/lvgl-touch.h"
 cp "$root/src/demo.h" "$boot/cmd/lvgl-demo.h"
+cp "$root/src/shell.h" "$boot/cmd/lvgl-shell.h"
 cp "$root/src/uboot-menu.h" "$boot/cmd/lvgl-uboot-menu.h"
 python3 "$root/scripts/integrate-menu.py" "$boot"
 python3 "$root/scripts/enable-volume-up.py" "$boot"
@@ -41,7 +44,7 @@ grep -qxF 'bootmenu_11=LVGL display test=lvgl_demo' "$boot/board/qualcomm/qcom-p
     printf '\nbootmenu_11=LVGL display test=lvgl_demo\n' >> "$boot/board/qualcomm/qcom-phone.env"
 cd "$boot"
 make qcom_defconfig phone.config
-for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON DM_I2C_GPIO; do
+for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON DM_I2C_GPIO CONSOLE_MUX CMDLINE_EDITING AUTO_COMPLETE; do
     grep -qx "CONFIG_${option}=y" .config
 done
 make -j"$(nproc)" DEVICE_TREE="$dt"
@@ -50,6 +53,8 @@ nm u-boot > "$out/symbols.txt"
 grep -q 'do_lvgl_demo' "$out/symbols.txt"
 grep -q 'boot_demo_render' "$out/symbols.txt"
 grep -q 'lvgl_bootmenu_select' "$out/symbols.txt"
+grep -q 'do_lvgl_shell' "$out/symbols.txt"
+grep -q 'shell_stdio_tstc' "$out/symbols.txt"
 grep -q 'boot_menu_render' "$out/symbols.txt"
 test -s "dts/upstream/src/arm64/$dt.dtb"
 touch_node=/touch-i2c/touchscreen@38

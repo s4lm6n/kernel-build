@@ -20,16 +20,11 @@ int ft8719_decode(const unsigned char report[FT8719_REPORT_SIZE], int *x, int *y
 
 static int hit(int width, int height, int count, int selected, int x, int y)
 {
-    int margin = width / 14;
-    int top = height * 15 / 100;
-    int step = height * 73 / 100 / BOOT_MENU_ROWS;
-    int card_h = step - height / 100;
-    if (x < margin || x >= width - margin || y < top || !step)
-        return -1;
-    int row = (y - top) / step;
-    if (row >= BOOT_MENU_ROWS || (y - top) % step >= card_h) return -1;
-    int target = selected / BOOT_MENU_ROWS * BOOT_MENU_ROWS + row;
-    return target < count ? target : -1;
+    int first = selected / BOOT_MENU_PAGE * BOOT_MENU_PAGE;
+    for (int i = 0; i < BOOT_MENU_PAGE && first + i < count; i++)
+        if (ui_contains(boot_menu_rect(width, height, i), x, y))
+            return first + i;
+    return -1;
 }
 
 enum boot_touch_action boot_touch_update(struct boot_touch_state *s,
@@ -61,7 +56,7 @@ enum boot_touch_action boot_touch_update(struct boot_touch_state *s,
     int adx = dx < 0 ? -dx : dx;
     int ady = dy < 0 ? -dy : dy;
     if (ady >= height / 9 && ady > adx) {
-        int target = (selected / BOOT_MENU_ROWS + (dy < 0 ? 1 : -1)) * BOOT_MENU_ROWS;
+        int target = (selected / BOOT_MENU_PAGE + (dy < 0 ? 1 : -1)) * BOOT_MENU_PAGE;
         if (target >= 0 && target < count) {
             *result = target;
             return TOUCH_PAGE;
