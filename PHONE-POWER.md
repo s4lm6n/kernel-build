@@ -2,7 +2,7 @@
 
 Based on the device-tested EFI-touch branch. Normal artifact remains peripheral mode and retains the native boot menu, touch, shell, serial, fastboot, UMS and EFI Absolute Pointer bridge. No changes to other branches.
 
-- Splash: two-frame LVGL startup screen on first menu entry; set `lvgl_splash=off` to disable.
+- Splash: disabled by default for immediate menu startup. Optional two-frame startup screen only with `lvgl_splash=yes`.
 - Clock: raw PM8998 RTC seconds (PM8941-compatible layout), checked for coherent reads and plausible epoch. UTC* means firmware RTC is raw, Linux EFI offset is not applied. Unset or inaccessible clock displays RTC --. No RTC writes.
 - Screen sleep: on menu inactivity after 30 s or Screen sleep tile, black framebuffer; hardware key, double tap (using existing active FT8719 polling), or USB plug/unplug wakes. Wake does not select a boot entry. No panel suspend or deep sleep. Awake Power key retains original Select behaviour. Disable timeout with `setenv lvgl_sleep off`.
 - True WLED backlight off is **opt-in experimental**: `setenv lvgl_wled yes`. It clears/restores only the already-enabled WLED module bit (PMI8998 USID3 0xd846 bit7, Linux qcom-wled driver). No panel regulators, current or brightness register writes. If display does not return, reboot; leave opt-in off. Brightness tile cycles software brightness (25/50/75/100), not hardware power savings.

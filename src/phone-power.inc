@@ -123,7 +123,7 @@ static void phone_splash(struct udevice *dev,struct video_priv *priv)
     static bool shown;
     if(shown)return;
     shown=true;
-    if(env_get("lvgl_splash") && !strcmp(env_get("lvgl_splash"),"off"))return;
+    if(!phone_enabled("lvgl_splash"))return;
     for(int n=35;n<=100;n+=65){
         if(phone_power_render(priv->xsize,priv->ysize,"Poco F1","U-Boot","Starting boot manager",n,fb_pixel,priv))break;
         sync_framebuffer(dev);
