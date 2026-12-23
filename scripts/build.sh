@@ -32,6 +32,20 @@ gcc -Wall -Wextra -Werror "$root/tests/power.c" -o "$work/power-test"
 "$work/power-test" | tee "$out/power-state-test.log"
 gcc -no-pie -o "$work/power-render" "$root/tests/power-render.c" "$work/lvgl-objects/lvgl-demo-lib.o"
 timeout 60 "$work/power-render" "$out/splash.ppm" "$out/charging.ppm" | tee "$out/power-render-test.log"
+python3 - "$out" <<'PY' | tee "$out/noir-palette-test.log"
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+names = ("lvgl-demo.ppm", "lvgl-menu-page1.ppm", "lvgl-menu-page2.ppm",
+         "lvgl-shell.ppm", "lvgl-fastboot.ppm", "splash.ppm", "charging.ppm")
+for name in names:
+    magic, dims, maxval, pixels = (root / name).read_bytes().split(b"\n", 3)
+    assert magic == b"P6" and dims == b"1080 2246" and maxval == b"255", name
+    assert len(pixels) == 1080 * 2246 * 3, name
+    assert pixels[0::3] == pixels[1::3] == pixels[2::3], name
+print("PASS: AMOLED Noir grayscale rendering across seven test screens")
+PY
+
 cp "$root/src/phone-power.inc" "$boot/cmd/lvgl-phone-power.inc"
 cp "$root/src/power-state.h" "$boot/cmd/lvgl-power-state.h"
 cp "$root/src/uboot.c" "$boot/cmd/lvgl-demo.c"
@@ -89,7 +103,7 @@ read -r phandle pin flags <<< "$(fdtget -t u "$dtb" /touch-i2c scl-gpios)"
 grep -q i2c_gpio_xfer "$out/symbols.txt"
 [[ $(fdtget -t s "dts/upstream/src/arm64/$dt.dtb" "$touch_node" compatible) == "focaltech,ft8719 i2c-chip" ]]
 [[ $(fdtget -t x "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reg) == 38 ]]
-for symbol in do_phone_sleep do_phone_charge do_phone_usbboot do_phone_brightness phone_power_render; do
+for symbol in do_phone_sleep do_phone_charge do_phone_usbboot do_phone_brightness do_phone_rtc phone_power_render; do
     grep -q "$symbol" "$out/symbols.txt"
 done
 grep -qx 'bootcmd=run menucmd' board/qualcomm/qcom-phone.env
