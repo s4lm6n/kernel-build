@@ -15,7 +15,7 @@ int main(int argc,char **argv){
         assert(!phone_power_render(W,H,i?"Charging monitor":"Poco F1",
             i?"57%":"U-Boot",i?"USB present | RTC --":"Starting boot manager",
             i?57:100,pixel,NULL));
-        assert(fb[0]==0x10141e);
+        assert(fb[0]==0x000000);
         FILE *f=fopen(argv[i+1],"wb");assert(f);
         fprintf(f,"P6\n%d %d\n255\n",W,H);
         for(int j=0;j<W*H;j++){fputc(fb[j]>>16,f);fputc(fb[j]>>8,f);fputc(fb[j],f);}

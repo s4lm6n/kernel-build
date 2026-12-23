@@ -11,3 +11,7 @@ Based on the device-tested EFI-touch branch. Normal artifact remains peripheral 
 - Device testing required: backlight access/restore, charging current/thermal regulation, USB OTG role/keyboard, RTC accuracy, double tap and wake. CI only proves compilation, renderer/policy unit tests, DT and image packaging.
 
 Hardware references: upstream Linux drivers/rtc/rtc-pm8xxx.c pm8941_regs; drivers/video/backlight/qcom-wled.c WLED module enable; pinned U-Boot upstream Beryllium EBBG DT.
+
+## Monochrome palette
+
+Pure black background, neutral dark cards, white selection with black text, gray secondary text and charging track. Applies to LVGL menu, native shell/terminal, keyboard and power display. No changes to touch, layout or boot actions.

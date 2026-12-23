@@ -24,8 +24,8 @@ int main(int argc, char **argv)
         return 1;
     for (int i = 0; i < W * H; i++)
         if (!drawn[i]) return 2;
-    if (fb[0] != 0x10141e || fb[(H * 2 / 9 + 50) * W + W / 4] != 0x334e79 ||
-        fb[(H * 4 / 11 + 50) * W + W / 4] != 0x265c4e)
+    if (fb[0] != 0x000000 || fb[(H * 2 / 9 + 50) * W + W / 4] != 0x181818 ||
+        fb[(H * 4 / 11 + 50) * W + W / 4] != 0x242424)
         return 3;
     FILE *f = fopen(argv[1], "wb");
     if (!f) return 4;

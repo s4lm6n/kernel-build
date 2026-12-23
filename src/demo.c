@@ -34,7 +34,7 @@ static void panel(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_t *label = lv_label_create(card);
     lv_label_set_text(label, name);
     lv_obj_set_style_text_font(label, &lv_font_montserrat_32, 0);
-    lv_obj_set_style_text_color(label, lv_color_hex(0xf4f6ff), 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xf5f5f5), 0);
     lv_obj_center(label);
 }
 
@@ -60,23 +60,23 @@ int boot_demo_render(int width, int height, demo_pixel_fn pixel, void *ctx)
     }
     lv_obj_t *screen = lv_disp_get_scr_act(disp);
     lv_obj_remove_style_all(screen);
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0x10141e), 0);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *title = lv_label_create(screen);
     lv_label_set_text(title, "Boot Manager");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_48, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(0xf4f6ff), 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xf5f5f5), 0);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, height / 14);
     int margin = width / 12;
     int card_height = height / 9;
-    panel(screen, margin, height * 2 / 9, width - 2 * margin, card_height, 0x334e79, "Mobian");
-    panel(screen, margin, height * 4 / 11, width - 2 * margin, card_height, 0x265c4e, "Android");
-    panel(screen, margin, height / 2, width - 2 * margin, card_height, 0x54456b, "Recovery");
-    panel(screen, margin, height * 7 / 11, width - 2 * margin, card_height, 0x3d4658, "Fastboot");
+    panel(screen, margin, height * 2 / 9, width - 2 * margin, card_height, 0x181818, "Mobian");
+    panel(screen, margin, height * 4 / 11, width - 2 * margin, card_height, 0x242424, "Android");
+    panel(screen, margin, height / 2, width - 2 * margin, card_height, 0x202020, "Recovery");
+    panel(screen, margin, height * 7 / 11, width - 2 * margin, card_height, 0x303030, "Fastboot");
     lv_obj_t *footer = lv_label_create(screen);
     lv_label_set_text(footer, "Display test only");
-    lv_obj_set_style_text_color(footer, lv_color_hex(0xb8c3d6), 0);
+    lv_obj_set_style_text_color(footer, lv_color_hex(0xbdbdbd), 0);
     lv_obj_align(footer, LV_ALIGN_BOTTOM_MID, 0, -height / 15);
     lv_refr_now(disp);
     lv_disp_remove(disp);
@@ -174,9 +174,9 @@ void boot_menu_end(void)
 }
 static void menu_card_active(int slot, int active)
 {
-    lv_obj_set_style_bg_color(menu_cards[slot], lv_color_hex(active?0xb7d4ff:0x263245), 0);
-    lv_obj_set_style_text_color(menu_icons[slot], lv_color_hex(active?0x132c4d:0xf4f6ff), 0);
-    lv_obj_set_style_text_color(menu_labels[slot], lv_color_hex(active?0x132c4d:0xf4f6ff), 0);
+    lv_obj_set_style_bg_color(menu_cards[slot], lv_color_hex(active?0xffffff:0x181818), 0);
+    lv_obj_set_style_text_color(menu_icons[slot], lv_color_hex(active?0x000000:0xf5f5f5), 0);
+    lv_obj_set_style_text_color(menu_labels[slot], lv_color_hex(active?0x000000:0xf5f5f5), 0);
 }
 
 int boot_menu_live(int width, int height, const char *const *titles,
@@ -223,17 +223,17 @@ int boot_menu_live(int width, int height, const char *const *titles,
     }
     lv_obj_t *screen = lv_disp_get_scr_act(disp);
     lv_obj_remove_style_all(screen);
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0x10141e), 0);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
 
     const lv_font_t *body = width >= 800 ? &lv_font_montserrat_32 : &lv_font_montserrat_14;
     const lv_font_t *heading = width >= 800 ? &lv_font_montserrat_48 : &lv_font_montserrat_32;
     const lv_font_t *small = width >= 800 ? &lv_font_montserrat_32 : &lv_font_montserrat_14;
-    lv_obj_t *title = menu_label(screen, LV_SYMBOL_SETTINGS "  Boot Manager", heading, 0xf4f6ff, width - 32);
+    lv_obj_t *title = menu_label(screen, LV_SYMBOL_SETTINGS "  Boot Manager", heading, 0xf5f5f5, width - 32);
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, width / 24, height / 23);
     lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_t *page = menu_label(screen, "Poco F1  |  U-Boot", small, 0xb8c3d6, width - 32);
+    lv_obj_t *page = menu_label(screen, "Poco F1  |  U-Boot", small, 0xbdbdbd, width - 32);
     lv_obj_align(page, LV_ALIGN_TOP_LEFT, width / 24, height / 11);
     lv_obj_set_style_text_align(page, LV_TEXT_ALIGN_LEFT, 0);
 
@@ -241,19 +241,19 @@ int boot_menu_live(int width, int height, const char *const *titles,
     menu_first=first;menu_selected=selected;menu_count=count;
     lv_snprintf(menu_hint,sizeof(menu_hint),"%s",hint);
     lv_snprintf(menu_status,sizeof(menu_status),"%s",status);
-    menu_battery=menu_label(screen,status,small,0xb8c3d6,0);
+    menu_battery=menu_label(screen,status,small,0xbdbdbd,0);
     lv_obj_align(menu_battery,LV_ALIGN_TOP_RIGHT,-width/24,height/11);
     for (int slot = 0; slot < BOOT_MENU_PAGE && first + slot < count; ++slot) {
         int index = first + slot, active = index == selected;
         struct ui_rect r = boot_menu_rect(width, height, slot);
         const struct menu_style *style = find_style(titles[index]);
-        unsigned int fg = active ? 0x132c4d : 0xf4f6ff;
+        unsigned int fg = active ? 0x000000 : 0xf5f5f5;
         lv_obj_t *card = lv_obj_create(screen);
         lv_obj_remove_style_all(card);
         lv_obj_set_pos(card, r.x, r.y);
         lv_obj_set_size(card, r.w, r.h);
         lv_obj_set_style_radius(card, width / 40, 0);
-        lv_obj_set_style_bg_color(card, lv_color_hex(active ? 0xb7d4ff : 0x263245), 0);
+        lv_obj_set_style_bg_color(card, lv_color_hex(active ? 0xffffff : 0x181818), 0);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
         lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_t *icon = menu_label(card, style ? style->icon : LV_SYMBOL_FILE, heading, fg, 0);
@@ -264,11 +264,11 @@ int boot_menu_live(int width, int height, const char *const *titles,
         menu_cards[slot]=card;menu_icons[slot]=icon;menu_labels[slot]=label;
     }
     lv_obj_t *footer = menu_label(screen, touch_hint ? touch_hint : "Volume: Move   Power: Select", small,
-                                 0xb8c3d6, width - 24);
+                                 0xbdbdbd, width - 24);
     lv_obj_align(footer, LV_ALIGN_BOTTOM_MID, 0, -height / 24);
     if (touch_hint) {
         lv_obj_t *keys = menu_label(screen, "Volume: Move   Power: Select", small,
-                                    0xb8c3d6, width - 24);
+                                    0xbdbdbd, width - 24);
         lv_obj_align(keys, LV_ALIGN_BOTTOM_MID, 0, -height / 100);
     }
     lv_refr_now(disp);
@@ -311,42 +311,42 @@ int shell_render(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
     if(!disp){lv_deinit();return -1;}
     lv_obj_t *screen=lv_disp_get_scr_act(disp);
     lv_obj_remove_style_all(screen);
-    lv_obj_set_style_bg_color(screen,lv_color_hex(0x10141e),0);
+    lv_obj_set_style_bg_color(screen,lv_color_hex(0x000000),0);
     lv_obj_set_style_bg_opa(screen,LV_OPA_COVER,0);
     lv_obj_clear_flag(screen,LV_OBJ_FLAG_SCROLLABLE);
     const lv_font_t *head=s->w>=800?&lv_font_montserrat_48:&lv_font_montserrat_32;
     const lv_font_t *keyfont=s->w>=800?&lv_font_montserrat_32:&lv_font_montserrat_14;
     struct ui_rect back=shell_back_rect(s);
     int keyboard=shell_has_keyboard(s);
-    lv_obj_t *b=shell_box(screen,back,s->w/40,s->confirm_exit?0xb7d4ff:0x263245);
+    lv_obj_t *b=shell_box(screen,back,s->w/40,s->confirm_exit?0xffffff:0x181818);
     const char *back_text=keyboard?LV_SYMBOL_LEFT:
         s->confirm_exit?"Confirm exit":LV_SYMBOL_LEFT "  Back to menu";
-    lv_obj_center(menu_label(b,back_text,head,s->confirm_exit?0x132c4d:0xf4f6ff,0));
-    lv_obj_t *title=menu_label(screen,s->title,head,0xf4f6ff,0);
+    lv_obj_center(menu_label(b,back_text,head,s->confirm_exit?0x000000:0xf5f5f5,0));
+    lv_obj_t *title=menu_label(screen,s->title,head,0xf5f5f5,0);
     lv_obj_set_pos(title,keyboard?back.x+back.w+s->w/28:s->w/32,s->h/22);
     if(!keyboard) {
         const char *msg=s->mode==SHELL_UMS?"Eject on host before exiting":
                         s->mode==SHELL_FASTBOOT?"Wait for host transfers to finish":
                         "Swipe log to scroll";
-        lv_obj_t *hint=menu_label(screen,msg,keyfont,0xb8c3d6,s->w-s->w/16);
+        lv_obj_t *hint=menu_label(screen,msg,keyfont,0xbdbdbd,s->w-s->w/16);
         lv_obj_set_pos(hint,s->w/32,s->h*81/100);
     }
     if (s->battery[0]) {
-        lv_obj_t *battery = menu_label(screen, s->battery, keyfont, 0xb8c3d6, 0);
+        lv_obj_t *battery = menu_label(screen, s->battery, keyfont, 0xbdbdbd, 0);
         lv_obj_align(battery, LV_ALIGN_TOP_RIGHT, -s->w/32, keyboard?back.y+back.h/3:s->h/22);
     }
-    shell_box(screen,shell_terminal_rect(s),0,0x080e18);
+    shell_box(screen,shell_terminal_rect(s),0,0x0a0a0a);
     for(int i=0;i<shell_key_count(s);i++){
         struct shell_key k=shell_key_at(s,i);
         int active=k.code==SK_ENTER||(k.code==SK_SHIFT&&s->shift)||
           (k.code==SK_CTRL&&s->ctrl)||(k.code==SK_ALT&&s->alt)||(k.code==SK_SYMBOL&&s->symbols);
-        lv_obj_t *o=shell_box(screen,k.rect,s->w/65,active?0xb7d4ff:0x263245);
+        lv_obj_t *o=shell_box(screen,k.rect,s->w/65,active?0xffffff:0x181818);
         const char *label=k.label;
         if(k.code==SK_UP)label=LV_SYMBOL_UP;
         if(k.code==SK_DOWN)label=LV_SYMBOL_DOWN;
         if(k.code==SK_LEFT)label=LV_SYMBOL_LEFT;
         if(k.code==SK_RIGHT)label=LV_SYMBOL_RIGHT;
-        lv_obj_center(menu_label(o,label,keyfont,active?0x132c4d:0xf4f6ff,k.rect.w-4));
+        lv_obj_center(menu_label(o,label,keyfont,active?0x000000:0xf5f5f5,k.rect.w-4));
     }
     lv_refr_now(disp);
     lv_disp_remove(disp);lv_deinit();put_pixel=NULL;pixel_context=NULL;
@@ -365,7 +365,7 @@ void shell_render_text(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
     int cursor_col=s->col;
     if (!s->render_valid)
         for(int y=r.y;y<r.y+r.h;y++)
-            for(int x=r.x;x<r.x+r.w;x++)pixel(ctx,x,y,0x080e18);
+            for(int x=r.x;x<r.x+r.w;x++)pixel(ctx,x,y,0x0a0a0a);
     for(int row=0;row<s->visible;row++) {
         for(int col=0;col<s->cols;col++) {
             unsigned ch=first+row<=s->last?(unsigned char)s->cells[first+row][col]:' ';
@@ -379,9 +379,9 @@ void shell_render_text(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
             for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
                 int i=y*w+x;
                 unsigned a=(bits[i/2] >> (i%2?0:4))&15;
-                unsigned red=8+(236*a+7)/15,green=14+(232*a+7)/15,blue=24+(231*a+7)/15;
-                unsigned rgb=(red<<16)|(green<<8)|blue;
-                if(cursor && y>=h-2 && x<w-2)rgb=0xb7d4ff;
+                unsigned gray=10+(235*a+7)/15;
+                unsigned rgb=(gray<<16)|(gray<<8)|gray;
+                if(cursor && y>=h-2 && x<w-2)rgb=0xffffff;
                 if(ui_contains(r,x0+x,y0+y))pixel(ctx,x0+x,y0+y,rgb);
             }
         }
@@ -411,11 +411,11 @@ int phone_power_render(int width, int height, const char *title,
     if(!disp){lv_deinit();put_pixel=NULL;return -1;}
     lv_obj_t *screen=lv_disp_get_scr_act(disp);
     lv_obj_remove_style_all(screen);
-    lv_obj_set_style_bg_color(screen,lv_color_hex(0x10141e),0);
+    lv_obj_set_style_bg_color(screen,lv_color_hex(0x000000),0);
     lv_obj_set_style_bg_opa(screen,LV_OPA_COVER,0);
     lv_obj_clear_flag(screen,LV_OBJ_FLAG_SCROLLABLE);
     const lv_font_t *font=width>=720?&lv_font_montserrat_48:&lv_font_montserrat_32;
-    lv_obj_t *name=menu_label(screen,title,font,0xf4f6ff,width*9/10);
+    lv_obj_t *name=menu_label(screen,title,font,0xf5f5f5,width*9/10);
     lv_obj_align(name,LV_ALIGN_TOP_MID,0,height/6);
     lv_obj_t *arc=lv_arc_create(screen);
     lv_obj_set_size(arc,width*3/5,width*3/5);
@@ -425,14 +425,14 @@ int phone_power_render(int width, int height, const char *title,
     lv_arc_set_range(arc,0,100);
     lv_arc_set_value(arc,progress<0?0:progress);
     lv_obj_remove_style(arc,NULL,LV_PART_KNOB);
-    lv_obj_set_style_arc_color(arc,lv_color_hex(0x263448),LV_PART_MAIN);
-    lv_obj_set_style_arc_color(arc,lv_color_hex(0xa8c7fa),LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(arc,lv_color_hex(0x404040),LV_PART_MAIN);
+    lv_obj_set_style_arc_color(arc,lv_color_hex(0xffffff),LV_PART_INDICATOR);
     lv_obj_set_style_arc_width(arc,width/42,LV_PART_MAIN);
     lv_obj_set_style_arc_width(arc,width/42,LV_PART_INDICATOR);
     lv_obj_clear_flag(arc,LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *num=menu_label(screen,value,font,0xa8c7fa,width/2);
+    lv_obj_t *num=menu_label(screen,value,font,0xffffff,width/2);
     lv_obj_align_to(num,arc,LV_ALIGN_CENTER,0,0);
-    lv_obj_t *hint=menu_label(screen,detail,&lv_font_montserrat_32,0xb8c3d6,width*9/10);
+    lv_obj_t *hint=menu_label(screen,detail,&lv_font_montserrat_32,0xbdbdbd,width*9/10);
     lv_obj_align(hint,LV_ALIGN_BOTTOM_MID,0,-height/7);
     lv_refr_now(disp);
     lv_disp_remove(disp);lv_deinit();put_pixel=NULL;pixel_context=NULL;

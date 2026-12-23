@@ -27,11 +27,11 @@ static int render(const char *const *titles, int count, int selected)
     for (int i = 0; i < W * H; i++)
         if (!drawn[i]) return 2;
     struct ui_rect r = boot_menu_rect(W,H,selected%BOOT_MENU_PAGE);
-    if(fb[(r.y+r.h/5)*W+r.x+r.w/2]!=0xb7d4ff)return 3;
+    if(fb[(r.y+r.h/5)*W+r.x+r.w/2]!=0xffffff)return 3;
     int other=(selected%BOOT_MENU_PAGE)==0?1:0;
     if (selected/BOOT_MENU_PAGE*BOOT_MENU_PAGE+other<count) {
         r=boot_menu_rect(W,H,other);
-        if(fb[(r.y+r.h/5)*W+r.x+r.w/2]!=0x263245)return 4;
+        if(fb[(r.y+r.h/5)*W+r.x+r.w/2]!=0x181818)return 4;
     }
     return 0;
 }
@@ -85,7 +85,7 @@ int main(int argc, char **argv)
     if(boot_menu_live(W,H,titles,count,1,"Touch: ready","73% USB",pixel,NULL))return 10;
     if(!writes||writes>=W*H/2||invalid)return 11;
     struct ui_rect active=boot_menu_rect(W,H,1);
-    if(fb[(active.y+active.h/5)*W+active.x+active.w/2]!=0xb7d4ff)return 12;
+    if(fb[(active.y+active.h/5)*W+active.x+active.w/2]!=0xffffff)return 12;
     writes=0;
     if(boot_menu_live(W,H,titles,count,1,"Touch: ready","72%",pixel,NULL))return 13;
     if(!writes||writes>=W*H/2||invalid)return 14;
