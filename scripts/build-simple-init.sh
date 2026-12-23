@@ -19,6 +19,9 @@ fetch https://github.com/tianocore/edk2.git "$edk_ref" "$work/edk2"
 # driver/Lua loading for the first hardware smoke test. Preserve the GUI.
 python3 "$root/scripts/prepare-preview.py" "$work/simple-init"
 cd "$work/simple-init"
+mkdir -p src/compat-probe
+cp "$root/probe/"* src/compat-probe/
+printf '\n  src/compat-probe/Probe.inf\n' >> SimpleInit.inc
 # Old EDK II BaseTools and vendored libraries predate GCC 13 warnings.
 # Keep compile errors fatal, but do not promote new warnings to errors.
 python3 - "$work/edk2" <<'PY'
@@ -36,6 +39,8 @@ install -m 0644 "$image" "$out/SimpleInit.efi"
 python3 "$root/scripts/verify-efi.py" "$out/SimpleInit.efi" | tee "$out/verify.log"
 file "$out/SimpleInit.efi" | tee -a "$out/verify.log"
 aarch64-linux-gnu-objdump -p "$out/SimpleInit.efi" > "$out/pe-headers.txt"
+install -m 0644 build-edk2/Build/SimpleInit/RELEASE_GCC5/AARCH64/EfiProbe.efi "$out/EfiProbe.efi"
+python3 "$root/scripts/verify-efi.py" "$out/EfiProbe.efi" | tee -a "$out/verify.log"
 cp LICENSE "$out/SimpleInit-LICENSE.txt"
 printf 'SimpleInit: %s\nEDK II: %s\nTarget: AARCH64 UEFI application (preview)\n' "$si_ref" "$edk_ref" > "$out/build-info.txt"
-(cd "$out" && sha256sum SimpleInit.efi > SHA256SUMS)
+(cd "$out" && sha256sum SimpleInit.efi EfiProbe.efi > SHA256SUMS)
