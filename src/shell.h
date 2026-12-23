@@ -12,6 +12,9 @@ struct shell_state {
     int esc, param, dirty, shift, ctrl, alt, symbols;
     int armed, tracking, start_x,start_y,last_x,last_y;
     char cells[SHELL_LINES][SHELL_COLS];
+    char battery[48];
+    int render_valid, render_cursor_row, render_cursor_col;
+    char rendered[SHELL_LINES][SHELL_COLS];
 };
 void shell_init(struct shell_state *s, int w, int h);
 void shell_feed(struct shell_state *s, char c);

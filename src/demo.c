@@ -2,6 +2,7 @@
 #include "lvgl.h"
 #include "demo.h"
 #include <string.h>
+#include "terminal-font.h"
 
 #define MAX_WIDTH 1440
 #define ROWS 32
@@ -85,6 +86,13 @@ int boot_demo_render(int width, int height, demo_pixel_fn pixel, void *ctx)
     return 0;
 }
 
+/* PMI8998 MSOC shadow registers must agree. */
+int battery_percent(int a,int b)
+{
+    if(a<0 || a>255 || a!=b)return -1;
+    return (a*100+127)/255;
+}
+
 /* Reuse the proven software display path; no OS actions live in the renderer. */
 int boot_menu_move(int count, int selected, int direction)
 {
@@ -150,8 +158,25 @@ static const struct menu_style *find_style(const char *title)
     return NULL;
 }
 
-int boot_menu_render(int width, int height, const char *const *titles,
-                     int count, int selected, const char *touch_hint, demo_pixel_fn pixel, void *ctx)
+static lv_disp_t *menu_disp;
+static lv_obj_t *menu_cards[BOOT_MENU_PAGE], *menu_icons[BOOT_MENU_PAGE], *menu_labels[BOOT_MENU_PAGE], *menu_battery;
+static int menu_first, menu_selected, menu_count;
+static char menu_hint[80], menu_status[48];
+
+void boot_menu_end(void)
+{
+    if(menu_disp) { lv_disp_remove(menu_disp); lv_deinit(); menu_disp=NULL; }
+    put_pixel=NULL; pixel_context=NULL;
+}
+static void menu_card_active(int slot, int active)
+{
+    lv_obj_set_style_bg_color(menu_cards[slot], lv_color_hex(active?0xb7d4ff:0x263245), 0);
+    lv_obj_set_style_text_color(menu_icons[slot], lv_color_hex(active?0x132c4d:0xf4f6ff), 0);
+    lv_obj_set_style_text_color(menu_labels[slot], lv_color_hex(active?0x132c4d:0xf4f6ff), 0);
+}
+
+int boot_menu_live(int width, int height, const char *const *titles,
+                     int count, int selected, const char *touch_hint, const char *battery, demo_pixel_fn pixel, void *ctx)
 {
     static lv_disp_draw_buf_t buffer;
     static lv_disp_drv_t driver;
@@ -161,6 +186,23 @@ int boot_menu_render(int width, int height, const char *const *titles,
         return -1;
     for (int i = 0; i < count; ++i)
         if (!titles[i]) return -1;
+    int first = selected / BOOT_MENU_PAGE * BOOT_MENU_PAGE;
+    const char *hint = touch_hint ? touch_hint : "";
+    const char *status = battery ? battery : "";
+    if(menu_disp && menu_first==first && menu_count==count && !strcmp(menu_hint,hint)) {
+        if(menu_selected!=selected) {
+            menu_card_active(menu_selected-first,0);
+            menu_card_active(selected-first,1);
+            menu_selected=selected;
+        }
+        if(strcmp(menu_status,status)) {
+            lv_label_set_text(menu_battery,status);
+            lv_snprintf(menu_status,sizeof(menu_status),"%s",status);
+        }
+        lv_refr_now(menu_disp);
+        return 0;
+    }
+    boot_menu_end();
     put_pixel = pixel;
     pixel_context = ctx;
     lv_init();
@@ -191,7 +233,12 @@ int boot_menu_render(int width, int height, const char *const *titles,
     lv_obj_align(page, LV_ALIGN_TOP_LEFT, width / 24, height / 11);
     lv_obj_set_style_text_align(page, LV_TEXT_ALIGN_LEFT, 0);
 
-    int first = selected / BOOT_MENU_PAGE * BOOT_MENU_PAGE;
+    menu_disp=disp;
+    menu_first=first;menu_selected=selected;menu_count=count;
+    lv_snprintf(menu_hint,sizeof(menu_hint),"%s",hint);
+    lv_snprintf(menu_status,sizeof(menu_status),"%s",status);
+    menu_battery=menu_label(screen,status,small,0xb8c3d6,0);
+    lv_obj_align(menu_battery,LV_ALIGN_TOP_RIGHT,-width/24,height/11);
     for (int slot = 0; slot < BOOT_MENU_PAGE && first + slot < count; ++slot) {
         int index = first + slot, active = index == selected;
         struct ui_rect r = boot_menu_rect(width, height, slot);
@@ -210,6 +257,7 @@ int boot_menu_render(int width, int height, const char *const *titles,
         lv_obj_t *label = menu_label(card, style ? style->label : titles[index], body, fg, r.w * 65 / 100);
         lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_align(label, LV_ALIGN_LEFT_MID, r.w * 30 / 100, 0);
+        menu_cards[slot]=card;menu_icons[slot]=icon;menu_labels[slot]=label;
     }
     lv_obj_t *footer = menu_label(screen, touch_hint ? touch_hint : "Volume: Move   Power: Select", small,
                                  0xb8c3d6, width - 24);
@@ -220,11 +268,16 @@ int boot_menu_render(int width, int height, const char *const *titles,
         lv_obj_align(keys, LV_ALIGN_BOTTOM_MID, 0, -height / 100);
     }
     lv_refr_now(disp);
-    lv_disp_remove(disp);
-    lv_deinit();
-    put_pixel = NULL;
-    pixel_context = NULL;
     return 0;
+}
+
+int boot_menu_render(int width,int height,const char *const *titles,int count,int selected,
+                     const char *hint,demo_pixel_fn pixel,void *ctx)
+{
+    boot_menu_end();
+    int ret=boot_menu_live(width,height,titles,count,selected,hint,NULL,pixel,ctx);
+    boot_menu_end();
+    return ret;
 }
 
 #include "shell.h"
@@ -264,6 +317,10 @@ int shell_render(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
     lv_obj_center(menu_label(b,LV_SYMBOL_LEFT,head,0xf4f6ff,0));
     lv_obj_t *title=menu_label(screen,"U-Boot Shell",head,0xf4f6ff,0);
     lv_obj_set_pos(title,back.x+back.w+s->w/28,back.y+back.h/4);
+    if (s->battery[0]) {
+        lv_obj_t *battery = menu_label(screen, s->battery, keyfont, 0xb8c3d6, 0);
+        lv_obj_align(battery, LV_ALIGN_TOP_RIGHT, -s->w/32, back.y+back.h/3);
+    }
     shell_box(screen,shell_terminal_rect(s),0,0x080e18);
     for(int i=0;i<shell_key_count(s);i++){
         struct shell_key k=shell_key_at(s,i);
@@ -279,43 +336,42 @@ int shell_render(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
     }
     lv_refr_now(disp);
     lv_disp_remove(disp);lv_deinit();put_pixel=NULL;pixel_context=NULL;
+    s->render_valid=0;
     shell_render_text(s,pixel,ctx);
     return 0;
 }
-/* Bitmap terminal uses LVGL's monospace 1-bpp font, scaled 1.5x on EBBG.
- * Redraw just this area for ordinary console output, not the keyboard. */
+/* Antialiased fixed-width font. Redraw only changed visible cells and cursor. */
 void shell_render_text(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
 {
+    const int w=s->cell, h=s->line;
     struct ui_rect r=shell_terminal_rect(s);
-    int scale=s->cell==24?3:2;
     int first=s->last+1-s->visible;if(first<0)first=0;
     first-=s->scroll;if(first<0)first=0;
-    for(int y=r.y;y<r.y+r.h;y++)
-        for(int x=r.x;x<r.x+r.w;x++)pixel(ctx,x,y,0x080e18);
-    for(int row=0;row<s->visible && first+row<=s->last;row++){
-        for(int col=0;col<s->cols;col++){
-            unsigned ch=s->cells[first+row][col];
-            if(ch==' ')continue;
-            lv_font_glyph_dsc_t d;
-            if(!lv_font_get_glyph_dsc(&lv_font_unscii_16,&d,ch,0))continue;
-            const uint8_t *bits=lv_font_get_glyph_bitmap(&lv_font_unscii_16,ch);
-            if(!bits)continue;
-            int x0=r.x+12+col*s->cell;
-            int y0=r.y+12+row*s->line;
-            int gy=17-d.box_h-d.ofs_y;
-            for(int y=0;y<d.box_h;y++)for(int x=0;x<d.box_w;x++){
-                int i=y*d.box_w+x;
-                if(!(bits[i/8]&(0x80>>(i%8))))continue;
-                for(int yy=(gy+y)*scale/2;yy<(gy+y+1)*scale/2;yy++)
-                    for(int xx=(d.ofs_x+x)*scale/2;xx<(d.ofs_x+x+1)*scale/2;xx++)
-                        if(ui_contains(r,x0+xx,y0+yy))pixel(ctx,x0+xx,y0+yy,0xf4f6ff);
+    int cursor_row=(!s->scroll && s->row>=first && s->row<first+s->visible)?s->row-first:-1;
+    int cursor_col=s->col;
+    if (!s->render_valid)
+        for(int y=r.y;y<r.y+r.h;y++)
+            for(int x=r.x;x<r.x+r.w;x++)pixel(ctx,x,y,0x080e18);
+    for(int row=0;row<s->visible;row++) {
+        for(int col=0;col<s->cols;col++) {
+            unsigned ch=first+row<=s->last?(unsigned char)s->cells[first+row][col]:' ';
+            if (ch<32||ch>126)ch='?';
+            int cursor = row==cursor_row && col==cursor_col;
+            int previous = row==s->render_cursor_row && col==s->render_cursor_col;
+            if(s->render_valid && s->rendered[row][col]==ch && cursor==previous)continue;
+            s->rendered[row][col]=ch;
+            const unsigned char *bits=w==16?terminal_26[ch-32]:terminal_17[ch-32];
+            int x0=r.x+12+col*w,y0=r.y+12+row*h;
+            for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
+                int i=y*w+x;
+                unsigned a=(bits[i/2] >> (i%2?0:4))&15;
+                unsigned red=8+(236*a+7)/15,green=14+(232*a+7)/15,blue=24+(231*a+7)/15;
+                unsigned rgb=(red<<16)|(green<<8)|blue;
+                if(cursor && y>=h-2 && x<w-2)rgb=0xb7d4ff;
+                if(ui_contains(r,x0+x,y0+y))pixel(ctx,x0+x,y0+y,rgb);
             }
         }
     }
-    if(!s->scroll && s->row>=first && s->row<first+s->visible){
-        int x=r.x+12+s->col*s->cell,y=r.y+12+(s->row-first+1)*s->line-3;
-        for(int dy=0;dy<2;dy++)for(int dx=0;dx<s->cell-2;dx++)
-            if(ui_contains(r,x+dx,y+dy))pixel(ctx,x+dx,y+dy,0xb7d4ff);
-    }
+    s->render_valid=1;s->render_cursor_row=cursor_row;s->render_cursor_col=cursor_col;
     s->dirty=0;
 }

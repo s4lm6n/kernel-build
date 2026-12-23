@@ -18,8 +18,8 @@ void shell_init(struct shell_state *s, int w, int h)
 {
     memset(s, 0, sizeof(*s));
     s->w = w; s->h = h;
-    s->cell = w >= 800 ? 24 : 16;
-    s->line = w >= 800 ? 27 : 18;
+    s->cell = w >= 800 ? 16 : 11;
+    s->line = w >= 800 ? 34 : 23;
     struct ui_rect r = shell_terminal_rect(s);
     s->cols = (r.w - 24) / s->cell;
     if (s->cols > SHELL_COLS) s->cols = SHELL_COLS;

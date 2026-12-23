@@ -12,4 +12,8 @@ struct ui_rect boot_menu_rect(int width, int height, int slot);
 int boot_menu_move(int count, int selected, int direction);
 int boot_menu_render(int width, int height, const char *const *titles,
                      int count, int selected, const char *touch_hint, demo_pixel_fn pixel, void *ctx);
+int boot_menu_live(int width,int height,const char *const *titles,int count,int selected,
+                   const char *hint,const char *battery,demo_pixel_fn pixel,void *ctx);
+void boot_menu_end(void);
+int battery_percent(int a,int b);
 #endif

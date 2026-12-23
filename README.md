@@ -17,6 +17,20 @@ The ARM64 workflow fetches that exact commit, not the moving main branch.
 - Upstream's UMS action exposes SCSI device 0, rather than the old 0,3,4 list.
   Verify storage behavior on physical hardware before relying on it.
 
+## UI refresh and battery
+The terminal uses a generated 4-bit antialiased DejaVu Sans Mono glyph atlas
+(26 px at native EBBG resolution), with fixed-width columns and clean line
+spacing. Terminal output redraws changed cells only; menu selection updates
+the two changed cards without recreating the LVGL display. Video damage
+tracking limits cache flushes; hardware frame rate is not guaranteed.
+The displayed PMI8998 battery percentage is the raw matched MSOC shadow
+register estimate (0–255 mapped to 0–100). The USB flag means cable presence,
+not proof that charging current is flowing. Read failures show Battery --.
+A battery read runs at entry and every five seconds, with bounded SPMI observer polling. Set `lvgl_battery=off` in the U-Boot environment to disable telemetry. No charger or fuel-gauge
+configuration registers are written; autonomous charging behavior is unchanged.
+The hardware reading must be compared with Mobian on a real phone.
+The generated font uses Debian's DejaVu package; its license is in the artifact.
+
 ## EFI variables
 
 [Tauchgang issue #5](https://gitlab.nura.eco/tauchgang/u-boot/-/work_items/5)

@@ -10,10 +10,12 @@ enum { W=1080,H=2246 };
 static uint32_t fb[W*H];
 static unsigned char drawn[W*H];
 static int bad;
+static unsigned writes;
 static void pixel(void *ctx,int x,int y,unsigned int rgb)
 {
     (void)ctx;
     if(x<0||x>=W||y<0||y>=H){bad=1;return;}
+    writes++;
     fb[y*W+x]=rgb;drawn[y*W+x]=1;
 }
 static struct shell_state state;
@@ -72,8 +74,16 @@ int main(int argc,char **argv)
     assert(state.last==127&&state.row==127);
     shell_init(&state,W,H);
     feed("U-Boot Shell\n=> help\nbootefi  printenv  version\n=> ");
+    strcpy(state.battery,"73% USB");
     assert(shell_render(&state,pixel,NULL)==0&&!bad);
     for(int i=0;i<W*H;i++)assert(drawn[i]);
+    writes=0;
+    shell_render_text(&state,pixel,NULL);
+    assert(writes==0);
+    feed("x");
+    shell_render_text(&state,pixel,NULL);
+    assert(writes>0&&writes<10000&&!bad);
+    puts("PASS: antialiased monospace terminal and changed-cell redraw");
     FILE *f=fopen(argv[1],"wb");assert(f);
     fprintf(f,"P6\n%d %d\n255\n",W,H);
     for(int i=0;i<W*H;i++){fputc(fb[i]>>16,f);fputc(fb[i]>>8,f);fputc(fb[i],f);}

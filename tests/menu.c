@@ -7,6 +7,7 @@ enum { W = 1080, H = 2246 };
 static uint32_t fb[W * H];
 static unsigned char drawn[W * H];
 static int invalid;
+static unsigned writes;
 static void pixel(void *ctx, int x, int y, unsigned int rgb)
 {
     (void)ctx;
@@ -14,6 +15,7 @@ static void pixel(void *ctx, int x, int y, unsigned int rgb)
         invalid = 1;
         return;
     }
+    writes++;
     fb[y * W + x] = rgb;
     drawn[y * W + x] = 1;
 }
@@ -74,6 +76,21 @@ int main(int argc, char **argv)
     const char *many[100];
     for (int i = 0; i < 100; i++) many[i] = "Dynamic entry";
     if (render(many, 100, 99) || render(many, 100, 0)) return 6;
+    if(battery_percent(0,0)!=0 || battery_percent(255,255)!=100 ||
+       battery_percent(128,128)!=50 || battery_percent(127,128)!=-1 ||
+       battery_percent(-1,-1)!=-1)return 7;
+    if(boot_menu_live(W,H,titles,count,0,"Touch: ready","73% USB",pixel,NULL))return 8;
+    if(save(argv[1]))return 9;
+    writes=0;
+    if(boot_menu_live(W,H,titles,count,1,"Touch: ready","73% USB",pixel,NULL))return 10;
+    if(!writes||writes>=W*H/2||invalid)return 11;
+    struct ui_rect active=boot_menu_rect(W,H,1);
+    if(fb[(active.y+active.h/5)*W+active.x+active.w/2]!=0xb7d4ff)return 12;
+    writes=0;
+    if(boot_menu_live(W,H,titles,count,1,"Touch: ready","72%",pixel,NULL))return 13;
+    if(!writes||writes>=W*H/2||invalid)return 14;
+    boot_menu_end();
+    puts("PASS: battery scaling, same-page selection partial redraw and live battery updates");
     puts("PASS: all 15 upstream menu positions, compact grid, boundary navigation, 100 entries and highlight");
     return 0;
 }

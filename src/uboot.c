@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <video.h>
 #include <i2c.h>
+#include <power/pmic.h>
+#include <dm/ofnode.h>
 #include <asm/gpio.h>
 #include <dm/pinctrl.h>
 #include <time.h>
@@ -21,10 +23,40 @@
 #include "lvgl-uboot-menu.h"
 
 static int shell_active, shell_back_pending;
+static int damage_x0=4096,damage_y0=4096,damage_x1,damage_y1;
+
+static void battery_read(char *text,size_t len)
+{
+    /* Xiaomi Beryllium: PMI8998 USID2. Only read the fuel-gauge MSOC shadow
+     * registers and USB presence interrupt state. Never write PMIC registers.
+     * Charging regulation remains entirely with existing firmware/hardware. */
+    struct udevice *pmic;
+    ofnode node=ofnode_path("/soc@0/spmi@c440000/pmic@2");
+    int pct=-1,usb=-1;
+    const char *off=env_get("lvgl_battery");
+    if(off&&!strcmp(off,"off")) { text[0]=0; return; }
+    if(ofnode_valid(node) && !uclass_get_device_by_ofnode(UCLASS_PMIC,node,&pmic)) {
+        for(int i=0;i<3;i++) {
+            int a=pmic_reg_read(pmic,0x4009);
+            int b=pmic_reg_read(pmic,0x400a);
+            pct=battery_percent(a,b);
+            if(pct>=0 || a<0 || b<0)break;
+        }
+        usb=pmic_reg_read(pmic,0x1310);
+    }
+    if(pct>=0)
+        snprintf(text,len,"%d%% %s",pct,usb>=0&&(usb&BIT(4))?"USB":"");
+    else
+        snprintf(text,len,"Battery -- %s",usb>=0&&(usb&BIT(4))?"USB":"");
+}
 
 static void fb_pixel(void *ctx, int x, int y, unsigned int rgb)
 {
     struct video_priv *priv = ctx;
+    if(x<damage_x0)damage_x0=x;
+    if(y<damage_y0)damage_y0=y;
+    if(x+1>damage_x1)damage_x1=x+1;
+    if(y+1>damage_y1)damage_y1=y+1;
     unsigned char *p = (unsigned char *)priv->fb + y * priv->line_length;
     unsigned int r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
     if (priv->bpix == VIDEO_BPP16)
@@ -65,8 +97,9 @@ static int get_framebuffer(struct udevice **vid, struct video_priv **fb)
 
 static int sync_framebuffer(struct udevice *dev)
 {
-    struct video_priv *priv = dev_get_uclass_priv(dev);
-    video_damage(dev, 0, 0, priv->xsize, priv->ysize);
+    if(damage_x1<=damage_x0 || damage_y1<=damage_y0)return 0;
+    video_damage(dev,damage_x0,damage_y0,damage_x1-damage_x0,damage_y1-damage_y0);
+    damage_x0=damage_y0=4096;damage_x1=damage_y1=0;
     return video_sync(dev, true);
 }
 
@@ -187,28 +220,34 @@ int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
     struct boot_touch_state touch_state = {0};
     struct udevice *touch;
     ulong last_poll = 0;
-    char touch_hint[64];
+    char touch_hint[64], battery[48];
+    ulong last_battery=get_timer(0);
 
     if (shell_active || get_framebuffer(&dev, &priv))
         return -1;
     touch = ft8719_open(touch_hint, sizeof(touch_hint));
+    battery_read(battery,sizeof(battery));
     cli_ch_init(&cch);
     for (;;) {
-        if (boot_menu_render(priv->xsize, priv->ysize, titles, count,
-                             selected, touch_hint, fb_pixel, priv) ||
+        if (boot_menu_live(priv->xsize, priv->ysize, titles, count,
+                             selected, touch_hint, battery, fb_pixel, priv) ||
             sync_framebuffer(dev))
             break;
         for (;;) {
             enum bootmenu_key key;
             int next;
             schedule();
-            if (!touch) {
-                key = bootmenu_loop(menu, &cch);
-            } else {
-                int ch = cli_ch_process(&cch, 0);
-                if (!ch)
-                    ch = cli_ch_process(&cch, tstc() ? getchar() : -ETIMEDOUT);
-                key = bootmenu_conv_key(ch);
+            int ch=cli_ch_process(&cch,0);
+            if(!ch)ch=cli_ch_process(&cch,tstc()?getchar():-ETIMEDOUT);
+            key=bootmenu_conv_key(ch);
+            if(key==BKEY_NONE && get_timer(last_battery)>=5000) {
+                char next_battery[48];
+                last_battery=get_timer(0);
+                battery_read(next_battery,sizeof(next_battery));
+                if(strcmp(battery,next_battery)) {
+                    strcpy(battery,next_battery);
+                    break;
+                }
             }
 
             if (touch && get_timer(last_poll) >= 30) {
@@ -255,6 +294,7 @@ int lvgl_bootmenu_select(struct bootmenu_data *menu, const char *const *titles)
         }
     }
 out:
+    boot_menu_end();
     video_clear(dev);
     return ret;
 }
@@ -346,7 +386,7 @@ static struct stdio_dev *shell_stdio;
 static int shell_pending_pos, shell_pending_len;
 static char shell_pending[4];
 static int shell_full_dirty, shell_rendering, shell_leave;
-static ulong shell_last_poll, shell_last_draw;
+static ulong shell_last_poll, shell_last_draw, shell_last_battery;
 static char shell_old_console[MAX_FILES][CONSOLE_LIST_SIZE];
 static int shell_attached[MAX_FILES];
 
@@ -355,7 +395,7 @@ static void shell_refresh(int force)
     if (!shell_active || shell_rendering ||
         (!shell_full_dirty && !shell_screen.dirty))
         return;
-    if (!force && get_timer(shell_last_draw) < 90)
+    if (!force && get_timer(shell_last_draw) < 33)
         return;
     shell_rendering = 1;
     int ret = 0;
@@ -420,6 +460,15 @@ static int shell_stdio_tstc(struct stdio_dev *dev)
                      (shell_screen.shift<<2) | (shell_screen.symbols<<3);
                 if (modifiers != next) shell_full_dirty=1;
             }
+        }
+    }
+    if(get_timer(shell_last_battery)>=5000) {
+        char status[48];
+        shell_last_battery=get_timer(0);
+        battery_read(status,sizeof(status));
+        if(strcmp(status,shell_screen.battery)) {
+            strcpy(shell_screen.battery,status);
+            shell_full_dirty=1;
         }
     }
     shell_refresh(0);
@@ -502,6 +551,8 @@ static int do_lvgl_shell(struct cmd_tbl *cmdtp,int flag,int argc,char *const arg
         if (stdio_register_dev(&d,&shell_stdio)) goto text_fallback;
     }
     shell_init(&shell_screen,shell_fb->xsize,shell_fb->ysize);
+    battery_read(shell_screen.battery,sizeof(shell_screen.battery));
+    shell_last_battery=get_timer(0);
     shell_pending_pos=shell_pending_len=0;
     shell_leave=shell_rendering=0;
     shell_full_dirty=1;
