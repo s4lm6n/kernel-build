@@ -39,6 +39,11 @@ jobs:
           key: penumbra-${{ hashFiles('Cargo.lock') }}
           restore-keys: penumbra-
 
+      - name: Fix virtual package name in bootstrap script
+        # libstdc++-dev is virtual in Debian trixie with no install candidate;
+        # pin the concrete version so apt-get in bootstrap-sysroot.sh succeeds.
+        run: sed -i 's/libstdc++-dev/libstdc++-14-dev/' scripts/debian-arm64/bootstrap-sysroot.sh
+
       - name: Bootstrap Debian arm64 sysroot
         run: ./scripts/debian-arm64/bootstrap-sysroot.sh
 
