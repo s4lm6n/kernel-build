@@ -18,3 +18,7 @@ bootefi ${loadaddr}
 ```
 
 The probe should print checkpoints, test a small GOP rectangle, and return. If it fails before PROBE 1, capture the U-Boot exception and console output (prefer USB serial if available); the failure may precede SimpleInit. If the probe passes, run the new SimpleInit.efi using the same load/boot command and report the last SI checkpoint. No flashing, boot order modifications or EFI variable writes are needed.
+
+## Slim UEFI tools (build 3)
+
+Remove ACPI Manager and its ACPI file-open handler, Add RAM Disk, Mouse Tools, Registry Editor (and Hivex library), GUI Benchmark and Calendar from the compiled UEFI application. Keep the core EFI/boot tools, file and text/image viewing, pointer/screen tests, serial console/log viewer, themes, configuration, language and clipboard. Retain the working build 2 startup safeguards and diagnostic EFI probe. The build checks linked application symbols and reports the compressed-size estimate for future embedding; no bootloader changes or flashing are performed.
