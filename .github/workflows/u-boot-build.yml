@@ -1,13 +1,13 @@
-name: U-Boot LVGL EBBG upstream
+name: U-Boot LVGL EBBG EFI touch
 on:
   push:
-    branches: [u-boot-lvgl-upstream]
+    branches: [u-boot-lvgl-efi-touch]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/u-boot-lvgl-upstream'
+    if: github.ref == 'refs/heads/u-boot-lvgl-efi-touch'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -21,6 +21,6 @@ jobs:
       - name: Upload EBBG test image and render evidence
         uses: actions/upload-artifact@v4
         with:
-          name: u-boot-beryllium-ebbg-lvgl-upstream-experimental
+          name: u-boot-beryllium-ebbg-lvgl-efi-touch-experimental
           path: output/
           if-no-files-found: error
