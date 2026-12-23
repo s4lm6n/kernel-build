@@ -47,8 +47,24 @@ jobs:
       - name: Bootstrap Debian arm64 sysroot
         run: ./scripts/debian-arm64/bootstrap-sysroot.sh
 
+      - name: Add lib symlink in sysroot
+        # Debian trixie is usrmerged: libraries live in usr/lib, but the
+        # libc linker scripts reference absolute /lib/aarch64-linux-gnu paths.
+        # Without this symlink ld cannot find libm.so.6 inside the sysroot.
+        run: |
+          sysroot="$HOME/.cache/penumbra/debian-arm64-sysroot"
+          [ -e "$sysroot/lib" ] || ln -s usr/lib "$sysroot/lib"
+          ls -l "$sysroot/lib/aarch64-linux-gnu/libm.so.6"
+
       - name: Cross-compile release binaries
         run: ./scripts/debian-arm64/build.sh
+
+      - name: Fix deb Depends in package script
+        # package.sh Depends misses libraries the binaries link against
+        # (ssl, sqlite3, stdc++, gcc runtime, libc, dbus, fontconfig).
+        run: |
+          sed -i 's/fontconfig, libfreetype6, dbus/fontconfig, libfontconfig1, libfreetype6, dbus, libdbus-1-3, libssl3, libsqlite3-0, libstdc++6, libgcc-s1, libc6/' scripts/debian-arm64/package.sh
+          grep -A1 'depends=' scripts/debian-arm64/package.sh | head -4
 
       - name: Build .deb package
         run: ./scripts/debian-arm64/package.sh
