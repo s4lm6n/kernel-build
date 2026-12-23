@@ -1,0 +1,57 @@
+name: Penumbra deb (arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: penumbra-env ref (branch, tag or commit)
+        required: false
+        default: main
+
+jobs:
+  build-deb:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout penumbra-env
+        uses: actions/checkout@v4
+        with:
+          repository: penumbra-mobile/penumbra-env
+          ref: ${{ inputs.ref }}
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu pkg-config binutils apt dpkg
+
+      - name: Install Rust + arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            ~/.cache/penumbra
+          key: penumbra-${{ hashFiles('Cargo.lock') }}
+          restore-keys: penumbra-
+
+      - name: Bootstrap Debian arm64 sysroot
+        run: ./scripts/debian-arm64/bootstrap-sysroot.sh
+
+      - name: Cross-compile release binaries
+        run: ./scripts/debian-arm64/build.sh
+
+      - name: Build .deb package
+        run: ./scripts/debian-arm64/package.sh
+
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: penumbra-deb-arm64
+          path: target/cross/debian-packages/*.deb
+          if-no-files-found: error
+          retention-days: 30
