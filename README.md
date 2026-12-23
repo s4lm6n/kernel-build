@@ -1,0 +1,7 @@
+# SimpleInit AArch64 UEFI preview
+
+Independent build experiment for Poco F1 / existing U-Boot LVGL. No changes to U-Boot or kernel branches. The pipeline builds the genuine BigfootACA/simple-init application with the EDK II revision from its original CI, and checks that the output is an AArch64 PE32+ EFI application. The preview disables automatic boot, persistent config saves, automatic external driver loading and startup Lua hooks; this is not a general read-only sandbox. Do not use partition or filesystem modification tools for smoke testing.
+
+The artifact contains `SimpleInit.efi`, checksums, build information, and verification logs. This is experimental, not a replacement bootloader. Keep the existing EFI loader and boot order intact. Copy to a separate file on the ESP only when ready to test. From U-Boot shell, use `part list scsi 0` and `fatls scsi 0:18 /` (the partition number is device-specific); then `fatload scsi 0:18 ${loadaddr} /EFI/simple-init/SimpleInit.efi` and `bootefi ${loadaddr} ${fdt_addr_r}` if the DT is valid. Never overwrite the working loader. If graphical input is unavailable, restart the phone without changing boot order.
+
+SimpleInit uses UEFI GOP plus standard UEFI keyboard/pointer protocols. Existing FT8719 LVGL input is internal to U-Boot and not an EFI Absolute Pointer implementation. Physical GUI/keyboard compatibility and actual Poco F1 boot are not yet verified. Build success is not runtime success.

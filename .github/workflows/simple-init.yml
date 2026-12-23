@@ -1,0 +1,24 @@
+name: Build SimpleInit AARCH64 EFI
+on:
+  push:
+    branches: [simple-init-uefi]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu uuid-dev iasl nasm gettext python3 python-is-python3 git file xz-utils
+      - name: Build and verify AArch64 EFI application
+        run: bash scripts/build-simple-init.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimpleInit-AARCH64-experimental
+          path: output/
+          if-no-files-found: error
