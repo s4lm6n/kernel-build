@@ -29,4 +29,10 @@ static inline int phone_wake_touch(struct phone_wake *s, int sample, unsigned lo
     }
     return 0;
 }
+/* Asia/Kolkata is UTC+05:30 (no daylight saving for supported RTC dates).
+ * The resolved UTC epoch is never modified or written to the RTC. */
+static inline unsigned int phone_local_epoch(unsigned int utc, int ist)
+{
+    return utc + (ist ? 19800U : 0U);
+}
 #endif

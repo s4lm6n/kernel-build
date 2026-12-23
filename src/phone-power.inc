@@ -108,6 +108,11 @@ static int phone_rtc_resolve(u32 raw,u32 *secs,const char **source)
     if(phone_rtc_plausible(raw)){*secs=raw;*source="raw RTC";return 0;}
     return -ENODATA;
 }
+static bool phone_clock_ist(void)
+{
+    const char *tz=env_get("lvgl_timezone");
+    return !tz || strcmp(tz,"UTC");
+}
 static void phone_clock(char *buf,size_t len,bool date)
 {
     u32 raw,secs;
@@ -116,8 +121,10 @@ static void phone_clock(char *buf,size_t len,bool date)
     if(phone_rtc_raw(&raw) || phone_rtc_resolve(raw,&secs,&source)){
         snprintf(buf,len,"RTC --");return;
     }
-    rtc_to_tm(secs,&tm);
-    const char *zone=!strcmp(source,"raw RTC")?"UTC*":"UTC";
+    bool ist=phone_clock_ist();
+    bool raw_source=!strcmp(source,"raw RTC");
+    rtc_to_tm(phone_local_epoch(secs,ist),&tm);
+    const char *zone=ist?(raw_source?"IST*":"IST"):(raw_source?"UTC*":"UTC");
     if(date)snprintf(buf,len,"%04d-%02d-%02d %02d:%02d %s",tm.tm_year,tm.tm_mon,tm.tm_mday,tm.tm_hour,tm.tm_min,zone);
     else snprintf(buf,len,"%02d:%02d %s",tm.tm_hour,tm.tm_min,zone);
 }
@@ -135,9 +142,11 @@ static int do_phone_rtc(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv
     rtc_to_tm(secs,&tm);
     snprintf(time,sizeof(time),"%04d-%02d-%02d %02d:%02d:%02d",tm.tm_year,tm.tm_mon,tm.tm_mday,tm.tm_hour,tm.tm_min,tm.tm_sec);
     printf("RTC: %s UTC (%s; Unix %u)\n",time,source,secs);
+    phone_clock(time,sizeof(time),true);
+    printf("Display time: %s\n",time);
     return 0;
 }
-U_BOOT_CMD(lvgl_rtc,1,0,do_phone_rtc,"Show raw PM8998 RTC and resolved UTC time","");
+U_BOOT_CMD(lvgl_rtc,1,0,do_phone_rtc,"Show raw PM8998 RTC, resolved UTC and local display time","");
 static void phone_status(char *buf,size_t len)
 {
     char battery[24],clock[24];

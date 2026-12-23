@@ -18,4 +18,10 @@ int main(void)
     assert(!phone_wake_touch(&s,1,410));
     assert(!phone_wake_touch(&s,0,450));
     puts("PASS: double-tap wake ignores held and invalid contacts");
+    /* 2026-12-23 13:42:52 UTC -> 19:12:52 IST. */
+    assert(phone_local_epoch(1798033372U,1)==1798053172U);
+    assert(phone_local_epoch(1798033372U,0)==1798033372U);
+    /* IST crosses into the next calendar day at 18:30 UTC. */
+    assert(phone_local_epoch(1798050600U,1)%86400U==0U);
+    puts("PASS: Kolkata UTC+05:30 display shift, UTC override and midnight rollover");
 }
