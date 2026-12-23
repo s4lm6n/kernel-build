@@ -19,6 +19,7 @@ fetch https://github.com/tianocore/edk2.git "$edk_ref" "$work/edk2"
 # driver/Lua loading for the first hardware smoke test. Preserve the GUI.
 python3 "$root/scripts/prepare-preview.py" "$work/simple-init"
 python3 "$root/scripts/prune-uefi.py" "$work/simple-init" | tee "$out/prune-test.log"
+python3 "$root/scripts/phone-ui.py" "$work/simple-init" | tee "$out/phone-ui-test.log"
 cd "$work/simple-init"
 mkdir -p src/compat-probe
 cp "$root/probe/"* src/compat-probe/
