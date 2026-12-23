@@ -49,9 +49,9 @@ int main(int argc, char **argv)
 {
     const char *titles[] = {
         "Boot", "Enable serial console gadget", "Enable USB mass storage",
-        "Reset device", "Touchscreen test", "Dump clocks", "Dump environment",
-        "Board info", "Dump bootargs", "Enable fastboot mode", "Drop to shell",
-        "LVGL display test", "Exit", "Text menu"
+        "Enable fastboot mode", "Drop to shell", "Reset device", "Dump clocks",
+        "Dump environment", "Board info", "Dump bootargs", "Power off",
+        "Touchscreen test", "LVGL display test", "Exit", "Text menu"
     };
     int count = sizeof(titles) / sizeof(titles[0]);
     if (argc != 3) return 1;
@@ -69,11 +69,11 @@ int main(int argc, char **argv)
             return 3;
         }
         if (i == 0 && save(argv[1])) return 4;
-        if (i == 13 && save(argv[2])) return 5;
+        if (i == count - 1 && save(argv[2])) return 5;
     }
     const char *many[100];
     for (int i = 0; i < 100; i++) many[i] = "Dynamic entry";
     if (render(many, 100, 99) || render(many, 100, 0)) return 6;
-    puts("PASS: all 14 menu positions, compact grid, boundary navigation, 100 entries and highlight");
+    puts("PASS: all 15 upstream menu positions, compact grid, boundary navigation, 100 entries and highlight");
     return 0;
 }

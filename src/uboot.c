@@ -65,8 +65,9 @@ static int get_framebuffer(struct udevice **vid, struct video_priv **fb)
 
 static int sync_framebuffer(struct udevice *dev)
 {
-    int ret = video_sync_copy_all(dev);
-    return ret ? ret : video_sync(dev, true);
+    struct video_priv *priv = dev_get_uclass_priv(dev);
+    video_damage(dev, 0, 0, priv->xsize, priv->ysize);
+    return video_sync(dev, true);
 }
 
 /* Reset only the FT8719, never toggle the shared LAB panel rail. */
@@ -314,9 +315,7 @@ static int do_lvgl_demo(struct cmd_tbl *cmdtp, int flag, int argc, char *const a
     ret = boot_demo_render(priv->xsize, priv->ysize, fb_pixel, priv);
     if (ret)
         return CMD_RET_FAILURE;
-    ret = video_sync_copy_all(dev);
-    if (!ret)
-        ret = video_sync(dev, true);
+    ret = sync_framebuffer(dev);
     if (ret)
         return CMD_RET_FAILURE;
     for (int i = 0; i < 50; i++) {
@@ -462,7 +461,7 @@ static int shell_attach_console(void)
         /* iomux_doenv may update the list even on partial success. */
         shell_attached[f]=1;
         if (iomux_doenv(f,next[f])) return -EIO;
-        if (iomux_match_device(console_devices[f],cd_count[f],shell_stdio)==cd_count[f])
+        if (iomux_match_device(console_devices[f],cd_count[f],shell_stdio)<0)
             return -EIO;
     }
     return 0;
@@ -531,7 +530,7 @@ static int do_lvgl_shell(struct cmd_tbl *cmdtp,int flag,int argc,char *const arg
         /* If a command explicitly changed console routing, exit rather
          * than leaving an inaccessible touch shell at the next prompt. */
         for (int f=0;f<MAX_FILES;f++)
-            if (iomux_match_device(console_devices[f],cd_count[f],shell_stdio)==cd_count[f])
+            if (iomux_match_device(console_devices[f],cd_count[f],shell_stdio)<0)
                 shell_leave=1;
         shell_refresh(1);
     }

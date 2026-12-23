@@ -15,7 +15,6 @@ def replace(old, new):
     s = s.replace(old, new, 1)
 
 replace("#include <linux/string.h>", '#include <linux/string.h>\n#include "lvgl-uboot-menu.h"')
-replace("int cmd_ret;\n\tint init = 0;", "int cmd_ret = CMD_RET_SUCCESS;\n\tint init = 0;")
 replace("struct menu *menu;\n\tstruct bootmenu_entry *iter;", "struct menu *menu = NULL;\n\tstruct bootmenu_entry *iter;")
 replace("\tmenu = menu_create(NULL, bootmenu->delay, 1, menu_display_statusline,", '''\t/*
 \t * Keep the original generator and action dispatch (including UEFI).
@@ -28,7 +27,9 @@ replace("\tmenu = menu_create(NULL, bootmenu->delay, 1, menu_display_statusline,
 \t\tint n = 0, selected;
 
 \t\tfor (iter = bootmenu->first; iter && n < MAX_COUNT; iter = iter->next)
-\t\t\ttitles[n++] = iter->title;
+\t\t\ttitles[n++] = (iter->type != BOOTMENU_TYPE_UEFI_BOOT_OPTION &&
+			              strlen(iter->title) >= 3 && iter->title[2] == ' ')
+			             ? iter->title + 3 : iter->title;
 \t\tif (!iter && n == bootmenu->count && n > 0) {
 \t\t\ttitles[n] = "Text menu";
 \t\t\tselected = lvgl_bootmenu_select(bootmenu, titles);

@@ -1,13 +1,13 @@
-name: U-Boot LVGL EBBG
+name: U-Boot LVGL EBBG upstream
 on:
   push:
-    branches: [u-boot-lvgl]
+    branches: [u-boot-lvgl-upstream]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/u-boot-lvgl'
+    if: github.ref == 'refs/heads/u-boot-lvgl-upstream'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -21,6 +21,6 @@ jobs:
       - name: Upload EBBG test image and render evidence
         uses: actions/upload-artifact@v4
         with:
-          name: u-boot-beryllium-ebbg-lvgl-experimental
+          name: u-boot-beryllium-ebbg-lvgl-upstream-experimental
           path: output/
           if-no-files-found: error

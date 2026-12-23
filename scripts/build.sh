@@ -3,7 +3,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(realpath -m "${1:-$root/work}")
 out=$(realpath -m "${2:-$root/output}")
-uboot_ref=6fc40f2499b1a517487933d7d81a482f6dce7751
+uboot_ref=904d52b8cc8ae5e7983fc2a328a1fde200702c93
 lvgl_ref=74d0a816a440eea53e030c4f1af842a94f7ce3d3
 dt=qcom/sdm845-xiaomi-beryllium-ebbg
 mkdir -p "$work" "$out"
@@ -15,7 +15,7 @@ fetch() {
     git -C "$dir" checkout --detach FETCH_HEAD
     [[ $(git -C "$dir" rev-parse HEAD) == "$ref" ]]
 }
-fetch https://git.codelinaro.org/clo/qcomlt/u-boot.git "$uboot_ref" "$work/u-boot"
+fetch https://github.com/u-boot/u-boot.git "$uboot_ref" "$work/u-boot"
 fetch https://github.com/lvgl/lvgl.git "$lvgl_ref" "$work/lvgl"
 boot="$work/u-boot"
 lvgl="$work/lvgl"
@@ -39,18 +39,21 @@ python3 "$root/scripts/enable-touch.py" "$boot"
 cp "$work/lvgl-objects/lvgl-demo-lib.o" "$boot/cmd/lvgl-demo-lib.o"
 grep -qxF 'obj-y += lvgl-demo.o lvgl-demo-lib.o' "$boot/cmd/Makefile" ||
     printf '\nobj-y += lvgl-demo.o lvgl-demo-lib.o\n' >> "$boot/cmd/Makefile"
-# Append a non-default menu entry; leave all original boot commands untouched.
-grep -qxF 'bootmenu_11=LVGL display test=lvgl_demo' "$boot/board/qualcomm/qcom-phone.env" ||
-    printf '\nbootmenu_11=LVGL display test=lvgl_demo\n' >> "$boot/board/qualcomm/qcom-phone.env"
+# Preserve QcomLT runtime EFI variable writes (RAM store; persistence requires OS sync).
+printf '\nCONFIG_FS_FAT=y\nCONFIG_FAT_WRITE=y\nCONFIG_EFI_VARIABLE_FILE_STORE=y\nCONFIG_EFI_RT_VOLATILE_STORE=y\nCONFIG_VIDEO_DAMAGE=y\n' >> "$boot/board/qualcomm/qcom-phone.config"
 cd "$boot"
-make qcom_defconfig phone.config
-for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON DM_I2C_GPIO CONSOLE_MUX CMDLINE_EDITING AUTO_COMPLETE; do
+make qcom_defconfig qcom-phone.config
+for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON DM_I2C_GPIO CONSOLE_MUX CMDLINE_EDITING AUTO_COMPLETE EFI_VARIABLE_FILE_STORE EFI_RT_VOLATILE_STORE VIDEO_DAMAGE; do
     grep -qx "CONFIG_${option}=y" .config
 done
 make -j"$(nproc)" DEVICE_TREE="$dt"
 # Validate command registration and target blob before wrapping.
 nm u-boot > "$out/symbols.txt"
 grep -q 'do_lvgl_demo' "$out/symbols.txt"
+grep -q 'efi_set_variable_runtime' "$out/symbols.txt"
+grep -qx 'CONFIG_EFI_RT_VOLATILE_STORE=y' .config
+grep -qx 'CONFIG_EFI_VARIABLE_FILE_STORE=y' .config
+echo "PASS: EFI runtime variable writes in RAM enabled; persistence requires OS sync" | tee "$out/efi-runtime-test.log"
 grep -q 'boot_demo_render' "$out/symbols.txt"
 grep -q 'lvgl_bootmenu_select' "$out/symbols.txt"
 grep -q 'do_lvgl_shell' "$out/symbols.txt"
@@ -71,6 +74,9 @@ grep -q i2c_gpio_xfer "$out/symbols.txt"
 [[ $(fdtget -t x "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reg) == 38 ]]
 grep -qx 'bootcmd=run menucmd' board/qualcomm/qcom-phone.env
 grep -qx 'bootdelay=-2' board/qualcomm/qcom-phone.env
+grep -qx 'bootmenu_10=Power off=poweroff' board/qualcomm/qcom-phone.env
+grep -qx 'bootmenu_11=Touchscreen test=lvgl_touch_test' board/qualcomm/qcom-phone.env
+grep -qx 'bootmenu_12=LVGL display test=lvgl_demo' board/qualcomm/qcom-phone.env
 read -r phandle pin flags <<< "$(fdtget -t u "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reset-gpios)"
 [[ "$pin" == 32 && "$flags" == 1 ]]
 grep -q 'do_lvgl_touch_test' "$out/symbols.txt"
@@ -85,7 +91,7 @@ grep -q 'qcom_gpio_set_flags' "$out/symbols.txt"
 echo "PASS: Volume Up GPIO binding, pull-up flag, keycode and linked drivers" | tee "$out/volume-up-test.log"
 gzip -n -c u-boot-nodtb.bin > "$work/u-boot-nodtb.bin.gz"
 cat "$work/u-boot-nodtb.bin.gz" "dts/upstream/src/arm64/$dt.dtb" > "$work/u-boot-dtb"
-image="$out/u-boot-xiaomi-beryllium-ebbg-lvgl-EXPERIMENTAL.img"
+image="$out/u-boot-xiaomi-beryllium-ebbg-lvgl-upstream-EXPERIMENTAL.img"
 python3 "$root/scripts/pack_boot.py" "$work/u-boot-dtb" "$image" | tee "$out/image-test.log"
 cp "$lvgl/LICENCE.txt" "$out/LVGL-LICENCE.txt"
 cp "dts/upstream/src/arm64/$dt.dtb" "$out/"

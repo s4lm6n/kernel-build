@@ -6,33 +6,38 @@ root = Path(sys.argv[1])
 
 env = root / "board/qualcomm/qcom-phone.env"
 text = env.read_text()
-old = "bootdelay=1\n"
+old = "bootdelay=0\n"
 assert text.count(old) == 1
 text = text.replace(old, "bootdelay=-2\n")
-old = "bootcmd=bootefi bootmgr; pause\n"
+old = "bootcmd=bootefi bootmgr; pause; run menucmd\n"
 assert text.count(old) == 1
 # Preserve bootmenu_0 exactly; only change the default entry into the menu.
 text = text.replace(old, "bootcmd=run menucmd\n")
-old = "bootmenu_4=Touchscreen test=run ts"
+old = "bootmenu_4=Drop to shell=setenv bootretry -1"
 assert text.count(old) == 1
-# Upstream test targets a different Synaptics controller, not EBBG.
-text = text.replace(old, "bootmenu_4=Touchscreen test=lvgl_touch_test")
-old = "bootmenu_10=Drop to shell=setenv bootretry -1"
-assert text.count(old) == 1
-text = text.replace(old, "bootmenu_10=Drop to shell=lvgl_shell")
+text = text.replace(old, "bootmenu_4=Drop to shell=lvgl_shell")
+# Keep native upstream entries, plus our touch and display diagnostics.
+text = text.replace("bootmenu_10=Power off=poweroff",
+                    "bootmenu_10=Power off=poweroff\nbootmenu_11=Touchscreen test=lvgl_touch_test\nbootmenu_12=LVGL display test=lvgl_demo")
+# Default graphical menu only; retain the physical keys for navigation.
+text = text.replace("button_cmd_0_name=Volume Down\nbutton_cmd_0=run menucmd\n", "")
 env.write_text(text)
 
 # The GENI I2C14 probe returned -ENXIO on the actual Poco F1. Use the
 # native U-Boot GPIO bitbang driver instead, on the same dedicated touch pins.
 # The original hardware I2C14 is disabled to avoid two masters on those pins.
-config = root / "board/qualcomm/phone.config"
+config = root / "board/qualcomm/qcom-phone.config"
 text = config.read_text()
 assert "CONFIG_DM_I2C_GPIO=y" not in text
 config.write_text(text + "\nCONFIG_DM_I2C_GPIO=y\n")
 
 dts = root / "dts/upstream/src/arm64/qcom/sdm845-xiaomi-beryllium-ebbg.dts"
 text = dts.read_text()
-assert "touchscreen@38" not in text
+# Remove the native FT8719 node; same pins are owned by the GPIO I2C bus.
+start = text.index("&i2c14 {")
+end = text.index("\n};", start) + len("\n};")
+assert "touchscreen@38" in text[start:end]
+text = text[:start] + text[end:]
 text += """
 / {
 	aliases {
@@ -86,13 +91,8 @@ text += """
 """
 dts.write_text(text)
 
-# Read only the TLMM input bit: a stale high output latch must not fake an
-# ACK or a released open-drain line. Preserve existing special pin handling.
-gpio = root / "drivers/gpio/msm_gpio.c"
-text = gpio.read_text()
-old = "return !!(readl(priv->base + GPIO_IN_OUT_REG(dev, gpio)) >> GPIO_IN);"
-assert text.count(old) == 1
-gpio.write_text(text.replace(old, "return (readl(priv->base + GPIO_IN_OUT_REG(dev, gpio)) >> GPIO_IN) & 1;"))
+# Upstream msm_gpio_get_value already masks the input bit.
+assert "& BIT(GPIO_IN)" in (root / "drivers/gpio/msm_gpio.c").read_text()
 
 # Harden the pinned i2c-gpio driver against clock stretching forever or
 # interpreting a GPIO read error as data. A single timeout aborts the transfer,

@@ -138,7 +138,8 @@ static const struct menu_style styles[] = {
     {"Enable fastboot mode", "Fastboot", LV_SYMBOL_CHARGE},
     {"Drop to shell", "Shell", LV_SYMBOL_KEYBOARD},
     {"LVGL display test", "Display test", LV_SYMBOL_IMAGE},
-    {"Exit", "Exit", LV_SYMBOL_POWER},
+    {"Power off", "Power off", LV_SYMBOL_POWER},
+    {"Exit", "Exit", LV_SYMBOL_CLOSE},
     {"Text menu", "Text menu", LV_SYMBOL_LIST},
 };
 

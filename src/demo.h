@@ -3,7 +3,7 @@
 #define LVGL_BOOT_DEMO_H
 typedef void (*demo_pixel_fn)(void *ctx, int x, int y, unsigned int rgb);
 int boot_demo_render(int width, int height, demo_pixel_fn pixel, void *ctx);
-#define BOOT_MENU_ROWS 7
+#define BOOT_MENU_ROWS 8
 #define BOOT_MENU_COLS 2
 #define BOOT_MENU_PAGE (BOOT_MENU_ROWS * BOOT_MENU_COLS)
 struct ui_rect { int x, y, w, h; };

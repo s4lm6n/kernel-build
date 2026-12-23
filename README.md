@@ -1,3 +1,48 @@
+# Poco F1 EBBG — upstream U-Boot LVGL (experimental)
+
+This branch ports the working QcomLT-based UI from `u-boot-lvgl` onto official
+[U-Boot v2027.01-rc5](https://github.com/u-boot/u-boot/commit/904d52b8cc8ae5e7983fc2a328a1fde200702c93).
+The ARM64 workflow fetches that exact commit, not the moving main branch.
+
+- Default graphical menu, all upstream entries (including Power off), touch test,
+  display test, native graphical shell and Text menu fallback. Eight compact rows
+  show all 15 default cards; extra EFI entries can paginate. Upstream's native
+  text-menu shortcut numbering remains intact; visual labels omit the prefix.
+- The known-good FT8719 GPIO I2C bus on GPIO33/34, reset GPIO32 and bounded
+  transfer recovery are retained. The official native I2C14 node is disabled in
+  this U-Boot DT only. No Linux DT or device is modified.
+- PM8998 GPIO support and explicit input pull-up are restored for Volume Up.
+- Framebuffer damage tracking and console mux registration checks are updated to
+  the upstream APIs. Serial/text fallback is retained.
+- Upstream's UMS action exposes SCSI device 0, rather than the old 0,3,4 list.
+  Verify storage behavior on physical hardware before relying on it.
+
+## EFI variables
+
+[Tauchgang issue #5](https://gitlab.nura.eco/tauchgang/u-boot/-/work_items/5)
+reports read-only/non-persistent EFI variables under Linux. Official source
+contains the same `EFI_RT_VOLATILE_STORE` option as the working QcomLT tree,
+but the official qcom defconfig does not set it. This build explicitly enables
+`EFI_VARIABLE_FILE_STORE` and `EFI_RT_VOLATILE_STORE`; CI checks final config
+and runtime symbol. Runtime writes use RAM and the OS must sync changes to the
+EFI file store for persistence. Authenticated variables are not supported by
+this backend. This is configuration parity, not hardware proof that BootNext
+or persistence works. Verify writable efivarfs and BootNext on the phone only
+after a successful temporary boot. Do not flash experimental images.
+
+## Build and tests
+
+Run the branch's ARM64 GitHub Actions workflow; the artifact includes the
+Android boot image, DTB, final config, test logs, render previews, symbol map
+and checksums. The old QcomLT branch and main are not changed. CI tests rendering,
+input encoding, touch decoding, selected-item mapping, final DT and EFI config;
+real panel, key, touch, shell, EFI and storage behavior remain device tests.
+
+## Historical QcomLT implementation notes
+
+The following describes the original working branch, not current upstream
+configuration or current hardware validation.
+
 # Poco F1 EBBG U-Boot LVGL boot menu
 
 Stage 3: native graphical frontend with default menu startup and experimental FT8719 touch input for the pinned QcomLT U-Boot boot menu. Stage 1 display rendering and return to the text menu were confirmed on the Poco F1 EBBG panel by the user.

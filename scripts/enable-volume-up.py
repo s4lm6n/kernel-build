@@ -16,8 +16,8 @@ def edit(path, replacements):
 
 # The phone defconfig already has the PMIC and key-remap drivers. GPIO keys
 # (unlike RESIN/power) additionally require the generic GPIO button driver.
-edit("board/qualcomm/phone.config", [
-    ("CONFIG_TOUCHSCREEN=y", "CONFIG_BUTTON_GPIO=y\nCONFIG_TOUCHSCREEN=y"),
+edit("board/qualcomm/qcom-phone.config", [
+    ("CONFIG_BUTTON_REMAP_PHONE_KEYS=y", "CONFIG_BUTTON_REMAP_PHONE_KEYS=y\nCONFIG_BUTTON_GPIO=y"),
 ])
 
 # The existing phone schematic description specifies active-low PM8998 GPIO6
@@ -32,6 +32,7 @@ edit("dts/upstream/src/arm64/qcom/sdm845-xiaomi-beryllium-common.dtsi", [
 # requested pull flags change the input bias; the hardware read-only quirk
 # continues to take precedence. PMIC_GPIO_PULL_UP_30 is 0 in the binding.
 edit("drivers/gpio/qcom_pmic_gpio.c", [
+    ('{ .compatible = "qcom,pm8994-gpio" },', '{ .compatible = "qcom,pm8998-gpio" },\n\t{ .compatible = "qcom,pm8994-gpio" },'),
     ("#define REG_DIG_PULL_NO_PU     0x5",
      "#define REG_DIG_PULL_UP_30     0x0\n#define REG_DIG_PULL_DOWN      0x4\n#define REG_DIG_PULL_NO_PU     0x5"),
     ("bool input, int value)\n{\n\tstruct qcom_pmic_gpio_data *plat = dev_get_plat(dev);\n\tuint32_t gpio_base",
