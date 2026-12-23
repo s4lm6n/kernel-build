@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0+
 /* Included after FT8719 init in lvgl-demo.c, shares its tested framebuffer. */
 #include <rtc.h>
+#include <efi_loader.h>
+#include <efi_variable.h>
 #include <vsprintf.h>
 #include <button.h>
 #include "lvgl-power-state.h"
@@ -37,27 +39,105 @@ static int phone_rtc_sample(struct udevice *pmic,u32 *value)
 {
     u32 v=0;
     for(int i=0;i<4;i++){
-        int b=pmic_reg_read(pmic,0x6048+i);
-        if(b<0)return b;
-        v|=(u32)b<<(i*8);
+        int byte=pmic_reg_read(pmic,0x6048+i);
+        if(byte<0)return byte;
+        v|=(u32)byte<<(i*8);
     }
     *value=v;
     return 0;
 }
-static void phone_clock(char *buf,size_t len,bool date)
+static int phone_rtc_raw(u32 *raw)
 {
     struct udevice *pmic=phone_pmic(0);
-    u32 a,b;
+    if(!pmic)return -ENODEV;
+    /* Retry coherent samples when the four byte reads cross a rollover. */
+    for(int i=0;i<3;i++){
+        u32 a,b;
+        int ret=phone_rtc_sample(pmic,&a);
+        if(ret)return ret;
+        ret=phone_rtc_sample(pmic,&b);
+        if(ret)return ret;
+        if(a==b || b==a+1U){*raw=b;return 0;}
+    }
+    return -EAGAIN;
+}
+static bool phone_rtc_plausible(u32 secs)
+{
+    return secs>=1577836800U && secs<=4102444799U;
+}
+static int phone_rtc_efi_offset(u32 *offset,bool init)
+{
+    static bool tried_init;
+    static const efi_guid_t guid =
+        EFI_GUID(0x882f8c2b,0x9646,0x435f,0x8d,0xe5,0xf2,0x08,0xff,0x80,0xc1,0xbd);
+    u8 info[12];
+    efi_uintn_t size=sizeof(info);
+    /* The variable store must be initialized before calling its read API.
+     * Never reset/reinitialize an existing EFI variable store. */
+    if(efi_obj_list_initialized!=EFI_SUCCESS){
+        if(!init || tried_init)return -ENOENT;
+        tried_init=true;
+        if(efi_init_obj_list()!=EFI_SUCCESS)return -ENOENT;
+    }
+    if(efi_get_variable_int(u"RTCInfo",&guid,NULL,&size,info,NULL)!=EFI_SUCCESS ||
+       size!=sizeof(info))return -ENOENT;
+    /* Linux rtc-pm8xxx uses a 12-byte structure with a little-endian
+     * GPS offset. Its unsigned 32-bit addition is intentional. */
+    *offset=((u32)info[0]|((u32)info[1]<<8)|((u32)info[2]<<16)|((u32)info[3]<<24))
+        +315964800U;
+    return 0;
+}
+static int phone_rtc_resolve(u32 raw,u32 *secs,const char **source)
+{
+    const char *override=env_get("lvgl_rtc_offset");
+    u32 offset;
+    if(override && *override){
+        char *end;
+        ulong n=simple_strtoul(override,&end,10);
+        if(end!=override && !*end && n<=0xffffffffUL &&
+           phone_rtc_plausible(raw+(u32)n)){
+            *secs=raw+(u32)n;*source="manual offset";return 0;
+        }
+    }
+    /* Only trigger EFI setup when the raw counter is not a plausible
+     * Unix date; otherwise use an already-initialized store if available. */
+    if(!phone_rtc_efi_offset(&offset,!phone_rtc_plausible(raw)) &&
+       phone_rtc_plausible(raw+offset)){
+        *secs=raw+offset;*source="RTCInfo";return 0;
+    }
+    if(phone_rtc_plausible(raw)){*secs=raw;*source="raw RTC";return 0;}
+    return -ENODATA;
+}
+static void phone_clock(char *buf,size_t len,bool date)
+{
+    u32 raw,secs;
+    const char *source;
     struct rtc_time tm;
-    /* Raw PM8941-compatible seconds; no RTC/offset writes. Reject unset clock. */
-    if(!pmic || phone_rtc_sample(pmic,&a) || phone_rtc_sample(pmic,&b) ||
-       (a!=b && b!=a+1) || b<1577836800U || b>4102444799U){
+    if(phone_rtc_raw(&raw) || phone_rtc_resolve(raw,&secs,&source)){
         snprintf(buf,len,"RTC --");return;
     }
-    rtc_to_tm(b,&tm);
-    if(date)snprintf(buf,len,"%04d-%02d-%02d %02d:%02d UTC*",tm.tm_year,tm.tm_mon,tm.tm_mday,tm.tm_hour,tm.tm_min);
-    else snprintf(buf,len,"%02d:%02d UTC*",tm.tm_hour,tm.tm_min);
+    rtc_to_tm(secs,&tm);
+    const char *zone=!strcmp(source,"raw RTC")?"UTC*":"UTC";
+    if(date)snprintf(buf,len,"%04d-%02d-%02d %02d:%02d %s",tm.tm_year,tm.tm_mon,tm.tm_mday,tm.tm_hour,tm.tm_min,zone);
+    else snprintf(buf,len,"%02d:%02d %s",tm.tm_hour,tm.tm_min,zone);
 }
+static int do_phone_rtc(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv[])
+{
+    u32 raw,secs;
+    const char *source;
+    int ret=phone_rtc_raw(&raw);
+    if(ret){printf("RTC: PM8998 read failed (%d)\n",ret);return CMD_RET_FAILURE;}
+    printf("RTC raw seconds: %u\n",raw);
+    ret=phone_rtc_resolve(raw,&secs,&source);
+    if(ret){puts("RTC: no plausible date; RTCInfo absent/invalid or counter unset\n");return CMD_RET_FAILURE;}
+    char time[48];
+    struct rtc_time tm;
+    rtc_to_tm(secs,&tm);
+    snprintf(time,sizeof(time),"%04d-%02d-%02d %02d:%02d:%02d",tm.tm_year,tm.tm_mon,tm.tm_mday,tm.tm_hour,tm.tm_min,tm.tm_sec);
+    printf("RTC: %s UTC (%s; Unix %u)\n",time,source,secs);
+    return 0;
+}
+U_BOOT_CMD(lvgl_rtc,1,0,do_phone_rtc,"Show raw PM8998 RTC and resolved UTC time","");
 static void phone_status(char *buf,size_t len)
 {
     char battery[24],clock[24];
