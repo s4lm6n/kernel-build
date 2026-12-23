@@ -12,6 +12,9 @@
 #include <i2c.h>
 #include <power/pmic.h>
 #include <dm/ofnode.h>
+#include <asm/global_data.h>
+#include <version.h>
+DECLARE_GLOBAL_DATA_PTR;
 #include <asm/gpio.h>
 #include <dm/pinctrl.h>
 #include <time.h>
@@ -380,12 +383,18 @@ U_BOOT_CMD(lvgl_demo, 1, 0, do_lvgl_demo, "Show LVGL display test for five secon
 #define SHELL_DEV "lvgl-shell"
 #define CONSOLE_LIST_SIZE 256
 static struct shell_state shell_screen;
+int lvgl_serial_active(void)
+{
+    return shell_active && shell_screen.mode==SHELL_SERIAL;
+}
+
 static struct udevice *shell_video, *shell_chip;
 static struct video_priv *shell_fb;
 static struct stdio_dev *shell_stdio;
 static int shell_pending_pos, shell_pending_len;
 static char shell_pending[4];
 static int shell_full_dirty, shell_rendering, shell_leave;
+static ulong shell_confirm_at;
 static ulong shell_last_poll, shell_last_draw, shell_last_battery;
 static char shell_old_console[MAX_FILES][CONSOLE_LIST_SIZE];
 static int shell_attached[MAX_FILES];
@@ -408,7 +417,7 @@ static void shell_refresh(int force)
     shell_full_dirty = 0;
     shell_last_draw = get_timer(0);
     shell_rendering = 0;
-    if (ret) {
+    if (ret && shell_screen.mode!=SHELL_FASTBOOT && shell_screen.mode!=SHELL_UMS) {
         shell_leave = 1;
         shell_pending[0] = 3;
         shell_pending_len = 1;
@@ -445,13 +454,21 @@ static int shell_stdio_tstc(struct stdio_dev *dev)
         int sample=ft8719_read(shell_chip,&x,&y);
         if (sample < TOUCH_INVALID) {
             shell_chip = NULL;
-            shell_request_leave(); /* don't trap the user if touch fails */
+            /* Don't abort a USB host transfer just because touch failed.
+             * Physical/serial input and native gadget cleanup remain available. */
+            if(shell_screen.mode!=SHELL_FASTBOOT && shell_screen.mode!=SHELL_UMS)
+                shell_request_leave();
         } else {
             int code=shell_touch(&shell_screen,sample,
                 x*shell_fb->xsize/1080,y*shell_fb->ysize/2246);
-            if (code == SK_BACK)
-                shell_request_leave();
-            else if (code) {
+            if (code == SK_BACK) {
+                if(shell_back_action(&shell_screen))
+                    shell_request_leave();
+                else {
+                    shell_confirm_at=get_timer(0);
+                    shell_full_dirty=1;
+                }
+            } else if (code && shell_has_keyboard(&shell_screen)) {
                 int modifiers=shell_screen.ctrl | (shell_screen.alt<<1) |
                      (shell_screen.shift<<2) | (shell_screen.symbols<<3);
                 shell_pending_len=shell_key_bytes(&shell_screen,code,shell_pending);
@@ -461,6 +478,10 @@ static int shell_stdio_tstc(struct stdio_dev *dev)
                 if (modifiers != next) shell_full_dirty=1;
             }
         }
+    }
+    if(shell_screen.confirm_exit && get_timer(shell_confirm_at)>=8000) {
+        shell_screen.confirm_exit=0;
+        shell_full_dirty=1;
     }
     if(get_timer(shell_last_battery)>=5000) {
         char status[48];
@@ -505,6 +526,8 @@ static int shell_attach_console(void)
             if (shell_list_append(next[f],dev->name)) return -ENOSPC;
         }
         if (!shell_old_console[f][0]) return -ENODEV;
+        if (shell_screen.mode==SHELL_SERIAL && shell_list_append(next[f],"usbacm"))
+            return -ENOSPC;
     }
     for (int f=0;f<MAX_FILES;f++){
         /* iomux_doenv may update the list even on partial success. */
@@ -512,6 +535,11 @@ static int shell_attach_console(void)
         if (iomux_doenv(f,next[f])) return -EIO;
         if (iomux_match_device(console_devices[f],cd_count[f],shell_stdio)<0)
             return -EIO;
+        if (shell_screen.mode==SHELL_SERIAL) {
+            struct stdio_dev *acm=stdio_get_by_name("usbacm");
+            if(!acm || iomux_match_device(console_devices[f],cd_count[f],acm)<0)
+                return -EIO;
+        }
     }
     return 0;
 }
@@ -532,16 +560,43 @@ int lvgl_shell_take_back(void)
     shell_back_pending=0;
     return ret;
 }
-static int do_lvgl_shell(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv[])
+/* Native efifetch-inspired text summary: no logo or EFI app needed. */
+static int do_lvgl_fetch(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv[])
+{
+    char out[512],battery[48];
+    struct udevice *video;
+    struct video_priv *fb;
+    int w=0,h=0;
+    const char *touch="Not checked";
+    if(shell_active) {
+        w=shell_fb->xsize;h=shell_fb->ysize;
+        touch=shell_chip?"FT8719 active":"Unavailable";
+        snprintf(battery,sizeof(battery),"%s",shell_screen.battery);
+    } else {
+        if(!get_framebuffer(&video,&fb)) {w=fb->xsize;h=fb->ysize;}
+        battery_read(battery,sizeof(battery));
+    }
+    shell_fetch_format(out,sizeof(out),U_BOOT_VERSION,
+                       (unsigned)(gd->ram_size >> 20),w,h,touch,battery);
+    puts(out);
+    return CMD_RET_SUCCESS;
+}
+U_BOOT_CMD(fetch,1,1,do_lvgl_fetch,"Show board and firmware summary","");
+
+/* All blocking USB operations keep native commands and cleanup paths.
+ * The touchscreen endpoint only supplies a confirmed Ctrl-C/keypress. */
+static int shell_session(enum shell_mode mode,const char *title,const char *command)
 {
     char hint[64];
     char line[CONFIG_SYS_CBSIZE+1];
+    int ret=CMD_RET_SUCCESS, prev_ctrlc;
     if (shell_active) return CMD_RET_FAILURE;
     if (get_framebuffer(&shell_video,&shell_fb)) goto text_fallback;
     if (env_get("bootmenu_ui") && !strcmp(env_get("bootmenu_ui"),"text"))
         goto text_fallback;
     shell_chip=ft8719_open(hint,sizeof(hint));
-    if (!shell_chip) goto text_fallback;
+    if (!shell_chip && (mode==SHELL_NORMAL || mode==SHELL_SERIAL))
+        goto text_fallback;
     if (!shell_stdio) {
         struct stdio_dev d={0};
         strcpy(d.name,SHELL_DEV);
@@ -550,7 +605,7 @@ static int do_lvgl_shell(struct cmd_tbl *cmdtp,int flag,int argc,char *const arg
         d.putc=shell_stdio_putc;d.puts=shell_stdio_puts;
         if (stdio_register_dev(&d,&shell_stdio)) goto text_fallback;
     }
-    shell_init(&shell_screen,shell_fb->xsize,shell_fb->ysize);
+    shell_init_mode(&shell_screen,shell_fb->xsize,shell_fb->ysize,mode,title);
     battery_read(shell_screen.battery,sizeof(shell_screen.battery));
     shell_last_battery=get_timer(0);
     shell_pending_pos=shell_pending_len=0;
@@ -564,22 +619,35 @@ static int do_lvgl_shell(struct cmd_tbl *cmdtp,int flag,int argc,char *const arg
         goto text_fallback;
     }
     bootretry_dont_retry();
-    puts("U-Boot Shell\n");
+    prev_ctrlc=disable_ctrlc(0);
+    clear_ctrlc();
+    if(mode==SHELL_NORMAL || mode==SHELL_SERIAL)
+        do_lvgl_fetch(NULL,0,0,NULL);
+    else printf("%s\n",title);
     shell_refresh(1);
-    while (!shell_leave) {
+    if(command) {
+        ret=run_command(command,0);
+        /* USB modes return once the native gadget command has cleaned up.
+         * Diagnostics keep the log on screen until a key or Back. */
+        if(mode==SHELL_INFO && !shell_leave) {
+            printf("\n%s\n",ret?"Command failed.":"Done.");
+            shell_refresh(1);
+            while(!shell_leave) {
+                if(tstc()) { getchar(); break; }
+                schedule();
+                mdelay(10);
+            }
+        }
+    } else while (!shell_leave) {
         line[0]=0;
         int n=cli_readline_into_buffer("=> ",line,0);
         if (shell_leave || n==-2) break;
         if (n<0) {puts("^C\n");continue;}
-        if (!n) continue; /* do not implicitly rerun destructive commands */
+        if (!n) continue;
         if (!strcmp(line,"exit")) break;
-        /* Uses U-Boot's real command parser, including env/EFI commands.
-         * After return redraw in case the command used the framebuffer. */
         run_command(line,0);
         shell_full_dirty=1;
         shell_screen.scroll=0;
-        /* If a command explicitly changed console routing, exit rather
-         * than leaving an inaccessible touch shell at the next prompt. */
         for (int f=0;f<MAX_FILES;f++)
             if (iomux_match_device(console_devices[f],cd_count[f],shell_stdio)<0)
                 shell_leave=1;
@@ -588,15 +656,67 @@ static int do_lvgl_shell(struct cmd_tbl *cmdtp,int flag,int argc,char *const arg
     shell_active=0;
     shell_pending_pos=shell_pending_len=0;
     shell_detach_console();
+    clear_ctrlc();
+    disable_ctrlc(prev_ctrlc);
     bootretry_init_cmd_timeout();
     bootretry_reset_cmd_timeout();
     video_clear(shell_video);
     shell_back_pending=1;
-    return CMD_RET_SUCCESS;
+    return ret;
 text_fallback:
-    puts("LVGL shell unavailable; using native text console\n");
-    env_set("bootretry","-1"); /* original Drop to shell behavior */
+    puts("LVGL session unavailable; using native console\n");
+    if(command) {
+        prev_ctrlc=disable_ctrlc(0);
+        ret=run_command(command,0);
+        clear_ctrlc();
+        disable_ctrlc(prev_ctrlc);
+        if(mode==SHELL_INFO)run_command("pause",0);
+        shell_back_pending=1;
+        return ret;
+    }
+    /* Leave the ordinary shell fallback unchanged, but don't strand the
+     * user in an untracked USB serial gadget if LVGL attach failed. */
+    if(mode==SHELL_SERIAL) {
+        puts("Graphical serial console unavailable. Use run serial_gadget for native USB console.\n");
+        shell_back_pending=1;
+        return CMD_RET_FAILURE;
+    }
+    env_set("bootretry","-1");
     bootretry_dont_retry();
     return CMD_RET_SUCCESS;
 }
+
+static int do_lvgl_shell(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv[])
+{
+    return shell_session(SHELL_NORMAL,"U-Boot Shell",NULL);
+}
 U_BOOT_CMD(lvgl_shell,1,0,do_lvgl_shell,"Open U-Boot touch terminal","");
+
+static int do_lvgl_mode(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv[])
+{
+    static const struct {
+        const char *name,*title,*command;
+        enum shell_mode mode;
+    } modes[]={
+        {"serial","Serial console",NULL,SHELL_SERIAL},
+        {"fastboot","Fastboot","run fastboot",SHELL_FASTBOOT},
+        {"ums","USB storage","ums 0 scsi 0",SHELL_UMS},
+        {"clocks","Clocks","clk dump",SHELL_INFO},
+        {"env","Environment","printenv",SHELL_INFO},
+        {"board","Board info","bdinfo",SHELL_INFO},
+        {"args","Boot args","fdt addr $fdt_addr_r; fdt print /chosen bootargs",SHELL_INFO},
+        {"touch","Touch test","lvgl_touch_test",SHELL_INFO},
+    };
+    if(argc!=2)return CMD_RET_USAGE;
+    if(!strcmp(argv[1],"display")) {
+        int ret=run_command("lvgl_demo",0);
+        shell_back_pending=1;
+        return ret;
+    }
+    for(unsigned i=0;i<sizeof(modes)/sizeof(modes[0]);i++)
+        if(!strcmp(argv[1],modes[i].name))
+            return shell_session(modes[i].mode,modes[i].title,modes[i].command);
+    return CMD_RET_USAGE;
+}
+U_BOOT_CMD(lvgl_mode,2,0,do_lvgl_mode,"Open a managed boot-manager mode",
+           "serial|fastboot|ums|clocks|env|board|args|touch|display");

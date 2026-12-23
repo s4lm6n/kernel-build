@@ -5,19 +5,58 @@
 #include "shell.h"
 #include "touch.h"
 
+int shell_fetch_format(char *out,unsigned len,const char *version,unsigned ram_mib,
+                       int width,int height,const char *touch,const char *battery)
+{
+    char display[48];
+    if(width>0 && height>0)
+        lv_snprintf(display,sizeof(display),"%d x %d",width,height);
+    else
+        lv_snprintf(display,sizeof(display),"Unavailable");
+    return lv_snprintf(out,len,
+        "Poco F1 / U-Boot\n"
+        "-----------------\n"
+        "Device    : Xiaomi Poco F1 (beryllium)\n"
+        "SoC       : Qualcomm Snapdragon 845\n"
+        "Firmware  : %s\n"
+        "Arch      : AArch64\n"
+        "Memory    : %u MiB (reported RAM)\n"
+        "Display   : %s\n"
+        "Touch     : %s\n"
+        "Battery   : %s\n\n",
+        version,ram_mib,display,touch,battery&&*battery?battery:"Unavailable");
+}
+
+int shell_has_keyboard(const struct shell_state *s)
+{
+    return s->mode==SHELL_NORMAL || s->mode==SHELL_SERIAL;
+}
+
+int shell_back_action(struct shell_state *s)
+{
+    if(s->mode==SHELL_FASTBOOT || s->mode==SHELL_UMS) {
+        if(!s->confirm_exit) { s->confirm_exit=1; return 0; }
+        s->confirm_exit=0;
+    }
+    return 1;
+}
+
 struct ui_rect shell_terminal_rect(const struct shell_state *s)
 {
     int m = s->w / 32;
-    return (struct ui_rect){m, s->h * 13 / 100, s->w - 2*m, s->h * 42 / 100};
+    return (struct ui_rect){m, s->h * 13 / 100, s->w - 2*m, s->h * (shell_has_keyboard(s)?42:65) / 100};
 }
 struct ui_rect shell_back_rect(const struct shell_state *s)
 {
+    if(!shell_has_keyboard(s))
+        return (struct ui_rect){s->w/32,s->h*88/100,s->w-2*(s->w/32),s->h*8/100};
     return (struct ui_rect){s->w / 32, s->h / 30, s->w / 7, s->h / 14};
 }
-void shell_init(struct shell_state *s, int w, int h)
+void shell_init_mode(struct shell_state *s,int w,int h,enum shell_mode mode,const char *title)
 {
     memset(s, 0, sizeof(*s));
-    s->w = w; s->h = h;
+    s->w = w; s->h = h; s->mode=mode;
+    lv_snprintf(s->title,sizeof(s->title),"%s",title);
     s->cell = w >= 800 ? 16 : 11;
     s->line = w >= 800 ? 34 : 23;
     struct ui_rect r = shell_terminal_rect(s);
@@ -27,6 +66,11 @@ void shell_init(struct shell_state *s, int w, int h)
     if (s->visible > SHELL_LINES) s->visible = SHELL_LINES;
     memset(s->cells, ' ', sizeof(s->cells));
     s->dirty = 1;
+}
+
+void shell_init(struct shell_state *s,int w,int h)
+{
+    shell_init_mode(s,w,h,SHELL_NORMAL,"U-Boot Shell");
 }
 
 static void next_line(struct shell_state *s)
@@ -122,6 +166,7 @@ static const char *special_label(int code)
 }
 int shell_key_count(const struct shell_state *s)
 {
+    if(!shell_has_keyboard(s))return 0;
     int n=0; for(int r=0;r<7;r++) n+=shell_row(s,r).count; return n;
 }
 struct shell_key shell_key_at(const struct shell_state *s,int index)

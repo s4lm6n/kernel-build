@@ -31,6 +31,22 @@ configuration registers are written; autonomous charging behavior is unchanged.
 The hardware reading must be compared with Mobian on a real phone.
 The generated font uses Debian's DejaVu package; its license is in the artifact.
 
+## Managed mode exits
+Fastboot and UMS use the existing native commands with a graphical log and
+Back to menu button. Tap twice to confirm exit after host transfers finish
+(UMS: safely eject first). The UI supplies Ctrl-C to the native command,
+rather than tearing a gadget down from the touchscreen event. Touch failure
+does not automatically abort USB transfers. Native hardware/serial keyed
+abort behavior remains available. UMS still exports scsi 0 only.
+The USB serial console uses the ordinary touch shell and temporarily adds
+usbacm to the live console mux, with non-blocking connect and TX in managed
+mode. Back or exit restores the original console lists and stops a newly
+opened ACM gadget. Diagnostic entries hold a scrollable log with Back.
+Display test returns after five seconds. Shell startup and the native `fetch` command show an efifetch-inspired
+aligned text summary with reported RAM, firmware, display, touch and battery,
+without a logo. Upstream `ufetch -n` is also enabled for the native extended report. No EFI application or artwork is required. Actual gadget teardown and
+re-entry need hardware testing; no USB host or charger changes.
+
 ## EFI variables
 
 [Tauchgang issue #5](https://gitlab.nura.eco/tauchgang/u-boot/-/work_items/5)

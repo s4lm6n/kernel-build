@@ -48,7 +48,7 @@ static void layout_check(void)
 }
 int main(int argc,char **argv)
 {
-    assert(argc==2);
+    assert(argc==3);
     shell_init(&state,W,H);
     layout_check();
     char out[4];
@@ -73,7 +73,12 @@ int main(int argc,char **argv)
     for(int i=0;i<300;i++)feed("line\n");
     assert(state.last==127&&state.row==127);
     shell_init(&state,W,H);
-    feed("U-Boot Shell\n=> help\nbootefi  printenv  version\n=> ");
+    char info[512];
+    int len=shell_fetch_format(info,sizeof(info),"U-Boot 2027.01-rc5",5632,W,H,"FT8719 active","73% USB");
+    assert(len>0&&len<(int)sizeof(info));
+    assert(strstr(info,"Memory    : 5632 MiB")&&strstr(info,"Display   : 1080 x 2246")&&strstr(info,"Battery   : 73% USB"));
+    feed(info);
+    feed("=> ");
     strcpy(state.battery,"73% USB");
     assert(shell_render(&state,pixel,NULL)==0&&!bad);
     for(int i=0;i<W*H;i++)assert(drawn[i]);
@@ -88,6 +93,34 @@ int main(int argc,char **argv)
     fprintf(f,"P6\n%d %d\n255\n",W,H);
     for(int i=0;i<W*H;i++){fputc(fb[i]>>16,f);fputc(fb[i]>>8,f);fputc(fb[i],f);}
     assert(!fclose(f));
+    shell_init_mode(&state,W,H,SHELL_FASTBOOT,"Fastboot");
+    assert(shell_key_count(&state)==0);
+    back=shell_back_rect(&state);
+    assert(back.y>shell_terminal_rect(&state).y+shell_terminal_rect(&state).h);
+    int x=back.x+back.w/2,y=back.y+back.h/2;
+    /* Ignore a held finger from the previous screen. Two distinct taps are needed. */
+    assert(shell_touch(&state,TOUCH_PRESS,x,y)==0);
+    assert(shell_touch(&state,TOUCH_RELEASE,0,0)==0);
+    assert(shell_touch(&state,TOUCH_PRESS,x,y)==0);
+    assert(shell_touch(&state,TOUCH_RELEASE,0,0)==SK_BACK);
+    assert(!shell_back_action(&state)&&state.confirm_exit);
+    assert(shell_touch(&state,TOUCH_PRESS,x,y)==0);
+    assert(shell_touch(&state,TOUCH_RELEASE,0,0)==SK_BACK);
+    assert(shell_back_action(&state)&&!state.confirm_exit);
+    feed("Fastboot\nUSB gadget ready\n");
+    strcpy(state.battery,"73% USB");
+    assert(shell_render(&state,pixel,NULL)==0&&!bad);
+    f=fopen(argv[2],"wb");assert(f);
+    fprintf(f,"P6\n%d %d\n255\n",W,H);
+    for(int i=0;i<W*H;i++){fputc(fb[i]>>16,f);fputc(fb[i]>>8,f);fputc(fb[i],f);}
+    assert(!fclose(f));
+    shell_init_mode(&state,W,H,SHELL_UMS,"USB storage");
+    assert(!shell_back_action(&state)&&shell_back_action(&state));
+    shell_init_mode(&state,W,H,SHELL_INFO,"Board info");
+    assert(shell_back_action(&state)&&shell_key_count(&state)==0);
+    shell_init_mode(&state,W,H,SHELL_SERIAL,"Serial console");
+    assert(shell_key_count(&state)>0&&shell_back_action(&state));
+    puts("PASS: managed modes, held-touch rejection, USB exit confirmation and serial keyboard");
     puts("PASS: shell keyboard layout, touch keys, Ctrl/Shift/Tab/arrows, symbols, return, terminal editing, scrollback and framebuffer");
     return 0;
 }

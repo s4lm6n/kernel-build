@@ -313,13 +313,23 @@ int shell_render(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
     const lv_font_t *head=s->w>=800?&lv_font_montserrat_48:&lv_font_montserrat_32;
     const lv_font_t *keyfont=s->w>=800?&lv_font_montserrat_32:&lv_font_montserrat_14;
     struct ui_rect back=shell_back_rect(s);
-    lv_obj_t *b=shell_box(screen,back,s->w/40,0x263245);
-    lv_obj_center(menu_label(b,LV_SYMBOL_LEFT,head,0xf4f6ff,0));
-    lv_obj_t *title=menu_label(screen,"U-Boot Shell",head,0xf4f6ff,0);
-    lv_obj_set_pos(title,back.x+back.w+s->w/28,back.y+back.h/4);
+    int keyboard=shell_has_keyboard(s);
+    lv_obj_t *b=shell_box(screen,back,s->w/40,s->confirm_exit?0xb7d4ff:0x263245);
+    const char *back_text=keyboard?LV_SYMBOL_LEFT:
+        s->confirm_exit?"Confirm exit":LV_SYMBOL_LEFT "  Back to menu";
+    lv_obj_center(menu_label(b,back_text,head,s->confirm_exit?0x132c4d:0xf4f6ff,0));
+    lv_obj_t *title=menu_label(screen,s->title,head,0xf4f6ff,0);
+    lv_obj_set_pos(title,keyboard?back.x+back.w+s->w/28:s->w/32,s->h/22);
+    if(!keyboard) {
+        const char *msg=s->mode==SHELL_UMS?"Eject on host before exiting":
+                        s->mode==SHELL_FASTBOOT?"Wait for host transfers to finish":
+                        "Swipe log to scroll";
+        lv_obj_t *hint=menu_label(screen,msg,keyfont,0xb8c3d6,s->w-s->w/16);
+        lv_obj_set_pos(hint,s->w/32,s->h*81/100);
+    }
     if (s->battery[0]) {
         lv_obj_t *battery = menu_label(screen, s->battery, keyfont, 0xb8c3d6, 0);
-        lv_obj_align(battery, LV_ALIGN_TOP_RIGHT, -s->w/32, back.y+back.h/3);
+        lv_obj_align(battery, LV_ALIGN_TOP_RIGHT, -s->w/32, keyboard?back.y+back.h/3:s->h/22);
     }
     shell_box(screen,shell_terminal_rect(s),0,0x080e18);
     for(int i=0;i<shell_key_count(s);i++){

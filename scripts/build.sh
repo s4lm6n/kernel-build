@@ -27,7 +27,7 @@ timeout 60 "$work/menu-test" "$out/lvgl-menu-page1.ppm" "$out/lvgl-menu-page2.pp
 gcc -no-pie -o "$work/touch-test" "$root/tests/touch.c" "$work/lvgl-objects/lvgl-demo-lib.o"
 "$work/touch-test" | tee "$out/touch-test.log"
 gcc -no-pie -o "$work/shell-test" "$root/tests/shell.c" "$work/lvgl-objects/lvgl-demo-lib.o"
-timeout 60 "$work/shell-test" "$out/lvgl-shell.ppm" | tee "$out/shell-test.log"
+timeout 60 "$work/shell-test" "$out/lvgl-shell.ppm" "$out/lvgl-fastboot.ppm" | tee "$out/shell-test.log"
 cp "$root/src/uboot.c" "$boot/cmd/lvgl-demo.c"
 cp "$root/src/touch.h" "$boot/cmd/lvgl-touch.h"
 cp "$root/src/demo.h" "$boot/cmd/lvgl-demo.h"
@@ -37,14 +37,15 @@ python3 "$root/scripts/integrate-menu.py" "$boot"
 python3 "$root/scripts/enable-volume-up.py" "$boot"
 python3 "$root/scripts/enable-touch.py" "$boot"
 python3 "$root/scripts/enable-battery.py" "$boot"
+python3 "$root/scripts/enable-modes.py" "$boot"
 cp "$work/lvgl-objects/lvgl-demo-lib.o" "$boot/cmd/lvgl-demo-lib.o"
 grep -qxF 'obj-y += lvgl-demo.o lvgl-demo-lib.o' "$boot/cmd/Makefile" ||
     printf '\nobj-y += lvgl-demo.o lvgl-demo-lib.o\n' >> "$boot/cmd/Makefile"
 # Preserve QcomLT runtime EFI variable writes (RAM store; persistence requires OS sync).
-printf '\nCONFIG_FS_FAT=y\nCONFIG_FAT_WRITE=y\nCONFIG_EFI_VARIABLE_FILE_STORE=y\nCONFIG_EFI_RT_VOLATILE_STORE=y\nCONFIG_VIDEO_DAMAGE=y\n' >> "$boot/board/qualcomm/qcom-phone.config"
+printf '\nCONFIG_FS_FAT=y\nCONFIG_FAT_WRITE=y\nCONFIG_EFI_VARIABLE_FILE_STORE=y\nCONFIG_EFI_RT_VOLATILE_STORE=y\nCONFIG_VIDEO_DAMAGE=y\nCONFIG_CMD_UFETCH=y\n' >> "$boot/board/qualcomm/qcom-phone.config"
 cd "$boot"
 make qcom_defconfig qcom-phone.config
-for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON DM_I2C_GPIO CONSOLE_MUX CMDLINE_EDITING AUTO_COMPLETE EFI_VARIABLE_FILE_STORE EFI_RT_VOLATILE_STORE VIDEO_DAMAGE; do
+for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON DM_I2C_GPIO CONSOLE_MUX CMDLINE_EDITING AUTO_COMPLETE EFI_VARIABLE_FILE_STORE EFI_RT_VOLATILE_STORE VIDEO_DAMAGE CMD_UFETCH; do
     grep -qx "CONFIG_${option}=y" .config
 done
 make -j"$(nproc)" DEVICE_TREE="$dt"
@@ -58,6 +59,10 @@ echo "PASS: EFI runtime variable writes in RAM enabled; persistence requires OS 
 grep -q 'boot_demo_render' "$out/symbols.txt"
 grep -q 'lvgl_bootmenu_select' "$out/symbols.txt"
 grep -q 'do_lvgl_shell' "$out/symbols.txt"
+grep -q 'do_lvgl_mode' "$out/symbols.txt"
+grep -q 'do_lvgl_fetch' "$out/symbols.txt"
+grep -q 'do_ufetch' "$out/symbols.txt"
+grep -q 'lvgl_serial_active' "$out/symbols.txt"
 grep -q 'shell_stdio_tstc' "$out/symbols.txt"
 grep -q 'boot_menu_live' "$out/symbols.txt"
 grep -q 'battery_percent' "$out/symbols.txt"
@@ -76,9 +81,12 @@ grep -q i2c_gpio_xfer "$out/symbols.txt"
 [[ $(fdtget -t x "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reg) == 38 ]]
 grep -qx 'bootcmd=run menucmd' board/qualcomm/qcom-phone.env
 grep -qx 'bootdelay=-2' board/qualcomm/qcom-phone.env
+grep -qx 'bootmenu_1=Enable serial console gadget=lvgl_mode serial' board/qualcomm/qcom-phone.env
+grep -qx 'bootmenu_2=Enable USB mass storage=lvgl_mode ums' board/qualcomm/qcom-phone.env
+grep -qx 'bootmenu_3=Enable fastboot mode=lvgl_mode fastboot' board/qualcomm/qcom-phone.env
 grep -qx 'bootmenu_10=Power off=poweroff' board/qualcomm/qcom-phone.env
-grep -qx 'bootmenu_11=Touchscreen test=lvgl_touch_test' board/qualcomm/qcom-phone.env
-grep -qx 'bootmenu_12=LVGL display test=lvgl_demo' board/qualcomm/qcom-phone.env
+grep -qx 'bootmenu_11=Touchscreen test=lvgl_mode touch' board/qualcomm/qcom-phone.env
+grep -qx 'bootmenu_12=LVGL display test=lvgl_mode display' board/qualcomm/qcom-phone.env
 read -r phandle pin flags <<< "$(fdtget -t u "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reset-gpios)"
 [[ "$pin" == 32 && "$flags" == 1 ]]
 grep -q 'do_lvgl_touch_test' "$out/symbols.txt"
