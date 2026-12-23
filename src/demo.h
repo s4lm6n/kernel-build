@@ -16,4 +16,8 @@ int boot_menu_live(int width,int height,const char *const *titles,int count,int 
                    const char *hint,const char *battery,demo_pixel_fn pixel,void *ctx);
 void boot_menu_end(void);
 int battery_percent(int a,int b);
+/* Lightweight LVGL splash and charging display, separate from existing menu. */
+int phone_power_render(int width, int height, const char *title,
+                       const char *value, const char *detail, int progress,
+                       demo_pixel_fn pixel, void *ctx);
 #endif

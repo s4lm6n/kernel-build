@@ -11,7 +11,7 @@
 #define LV_FONT_MONTSERRAT_32 1
 #define LV_FONT_MONTSERRAT_48 1
 #define LV_FONT_DEFAULT &lv_font_montserrat_32
-#define LV_USE_ARC 0
+#define LV_USE_ARC 1
 #define LV_USE_BAR 0
 #define LV_USE_BTN 0
 #define LV_USE_BTNMATRIX 0

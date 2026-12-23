@@ -28,6 +28,12 @@ gcc -no-pie -o "$work/touch-test" "$root/tests/touch.c" "$work/lvgl-objects/lvgl
 "$work/touch-test" | tee "$out/touch-test.log"
 gcc -no-pie -o "$work/shell-test" "$root/tests/shell.c" "$work/lvgl-objects/lvgl-demo-lib.o"
 timeout 60 "$work/shell-test" "$out/lvgl-shell.ppm" "$out/lvgl-fastboot.ppm" | tee "$out/shell-test.log"
+gcc -Wall -Wextra -Werror "$root/tests/power.c" -o "$work/power-test"
+"$work/power-test" | tee "$out/power-state-test.log"
+gcc -no-pie -o "$work/power-render" "$root/tests/power-render.c" "$work/lvgl-objects/lvgl-demo-lib.o"
+timeout 60 "$work/power-render" "$out/splash.ppm" "$out/charging.ppm" | tee "$out/power-render-test.log"
+cp "$root/src/phone-power.inc" "$boot/cmd/lvgl-phone-power.inc"
+cp "$root/src/power-state.h" "$boot/cmd/lvgl-power-state.h"
 cp "$root/src/uboot.c" "$boot/cmd/lvgl-demo.c"
 cp "$root/src/touch.h" "$boot/cmd/lvgl-touch.h"
 cp "$root/src/demo.h" "$boot/cmd/lvgl-demo.h"
@@ -39,14 +45,15 @@ python3 "$root/scripts/enable-touch.py" "$boot"
 python3 "$root/scripts/enable-battery.py" "$boot"
 python3 "$root/scripts/enable-modes.py" "$boot"
 python3 "$root/scripts/enable-efi-touch.py" "$boot"
+python3 "$root/scripts/enable-phone-power.py" "$boot"
 cp "$work/lvgl-objects/lvgl-demo-lib.o" "$boot/cmd/lvgl-demo-lib.o"
 grep -qxF 'obj-y += lvgl-demo.o lvgl-demo-lib.o' "$boot/cmd/Makefile" ||
     printf '\nobj-y += lvgl-demo.o lvgl-demo-lib.o\n' >> "$boot/cmd/Makefile"
 # Preserve QcomLT runtime EFI variable writes (RAM store; persistence requires OS sync).
-printf '\nCONFIG_FS_FAT=y\nCONFIG_FAT_WRITE=y\nCONFIG_EFI_VARIABLE_FILE_STORE=y\nCONFIG_EFI_RT_VOLATILE_STORE=y\nCONFIG_VIDEO_DAMAGE=y\nCONFIG_CMD_UFETCH=y\n' >> "$boot/board/qualcomm/qcom-phone.config"
+printf '\nCONFIG_FS_FAT=y\nCONFIG_FAT_WRITE=y\nCONFIG_EFI_VARIABLE_FILE_STORE=y\nCONFIG_EFI_RT_VOLATILE_STORE=y\nCONFIG_VIDEO_DAMAGE=y\nCONFIG_CMD_UFETCH=y\nCONFIG_USB_KEYBOARD=y\nCONFIG_USB_STORAGE=y\n' >> "$boot/board/qualcomm/qcom-phone.config"
 cd "$boot"
 make qcom_defconfig qcom-phone.config
-for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON DM_I2C_GPIO CONSOLE_MUX CMDLINE_EDITING AUTO_COMPLETE EFI_VARIABLE_FILE_STORE EFI_RT_VOLATILE_STORE VIDEO_DAMAGE CMD_UFETCH; do
+for option in BUTTON_GPIO BUTTON_QCOM_PMIC BUTTON_REMAP_PHONE_KEYS BUTTON_KEYBOARD QCOM_PMIC_GPIO CMD_BUTTON DM_I2C_GPIO CONSOLE_MUX CMDLINE_EDITING AUTO_COMPLETE EFI_VARIABLE_FILE_STORE EFI_RT_VOLATILE_STORE VIDEO_DAMAGE CMD_UFETCH USB_KEYBOARD USB_STORAGE; do
     grep -qx "CONFIG_${option}=y" .config
 done
 make -j"$(nproc)" DEVICE_TREE="$dt"
@@ -82,6 +89,9 @@ read -r phandle pin flags <<< "$(fdtget -t u "$dtb" /touch-i2c scl-gpios)"
 grep -q i2c_gpio_xfer "$out/symbols.txt"
 [[ $(fdtget -t s "dts/upstream/src/arm64/$dt.dtb" "$touch_node" compatible) == "focaltech,ft8719 i2c-chip" ]]
 [[ $(fdtget -t x "dts/upstream/src/arm64/$dt.dtb" "$touch_node" reg) == 38 ]]
+for symbol in do_phone_sleep do_phone_charge do_phone_usbboot do_phone_brightness phone_power_render; do
+    grep -q "$symbol" "$out/symbols.txt"
+done
 grep -qx 'bootcmd=run menucmd' board/qualcomm/qcom-phone.env
 grep -qx 'bootdelay=-2' board/qualcomm/qcom-phone.env
 grep -qx 'bootmenu_1=Enable serial console gadget=lvgl_mode serial' board/qualcomm/qcom-phone.env
@@ -104,8 +114,18 @@ grep -q 'qcom_gpio_set_flags' "$out/symbols.txt"
 echo "PASS: Volume Up GPIO binding, pull-up flag, keycode and linked drivers" | tee "$out/volume-up-test.log"
 gzip -n -c u-boot-nodtb.bin > "$work/u-boot-nodtb.bin.gz"
 cat "$work/u-boot-nodtb.bin.gz" "dts/upstream/src/arm64/$dt.dtb" > "$work/u-boot-dtb"
-image="$out/u-boot-xiaomi-beryllium-ebbg-lvgl-efi-touch-EXPERIMENTAL.img"
+image="$out/u-boot-xiaomi-beryllium-ebbg-lvgl-phone-power-EXPERIMENTAL.img"
 python3 "$root/scripts/pack_boot.py" "$work/u-boot-dtb" "$image" | tee "$out/image-test.log"
+# Alternate host-only DT, no new VBUS sourcing or charger writes.
+usbnode=/soc@0/usb@a6f8800/usb@a600000
+[[ $(fdtget -t s "$dtb" "$usbnode" dr_mode) == peripheral ]]
+hostdt="$out/beryllium-ebbg-usb-host.dtb"
+cp "$dtb" "$hostdt"
+fdtput -t s "$hostdt" "$usbnode" dr_mode host
+[[ $(fdtget -t s "$hostdt" "$usbnode" dr_mode) == host ]]
+cat "$work/u-boot-nodtb.bin.gz" "$hostdt" > "$work/u-boot-host-dtb"
+python3 "$root/scripts/pack_boot.py" "$work/u-boot-host-dtb" "$out/u-boot-xiaomi-beryllium-ebbg-lvgl-usb-host-EXPERIMENTAL.img" | tee "$out/host-image-test.log"
+echo "PASS: USB host alternate DT; peripheral image remains default" | tee "$out/usb-role-test.log"
 cp "$lvgl/LICENCE.txt" "$out/LVGL-LICENCE.txt"
 cp /usr/share/doc/fonts-dejavu-core/copyright "$out/DejaVu-font-LICENSE.txt"
 cp "dts/upstream/src/arm64/$dt.dtb" "$out/"

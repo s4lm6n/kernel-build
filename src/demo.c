@@ -148,6 +148,10 @@ static const struct menu_style styles[] = {
     {"LVGL display test", "Display test", LV_SYMBOL_IMAGE},
     {"Power off", "Power off", LV_SYMBOL_POWER},
     {"Exit", "Exit", LV_SYMBOL_CLOSE},
+    {"Screen sleep", "Screen sleep", LV_SYMBOL_POWER},
+    {"Charging monitor", "Charging monitor", LV_SYMBOL_CHARGE},
+    {"Brightness", "Brightness", LV_SYMBOL_SETTINGS},
+    {"USB boot", "USB boot", LV_SYMBOL_USB},
     {"Text menu", "Text menu", LV_SYMBOL_LIST},
 };
 
@@ -384,4 +388,53 @@ void shell_render_text(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
     }
     s->render_valid=1;s->render_cursor_row=cursor_row;s->render_cursor_col=cursor_col;
     s->dirty=0;
+}
+
+/* Static LVGL recovery-style power screen. Progress < 0 hides the gauge. */
+int phone_power_render(int width, int height, const char *title,
+                       const char *value, const char *detail, int progress,
+                       demo_pixel_fn pixel, void *ctx)
+{
+    static lv_disp_draw_buf_t buffer;
+    static lv_disp_drv_t driver;
+    if (!pixel || width < 320 || width > MAX_WIDTH || height < 560 || height > 4096)
+        return -1;
+    boot_menu_end();
+    put_pixel = pixel;
+    pixel_context = ctx;
+    lv_init();
+    lv_disp_draw_buf_init(&buffer, pixels, NULL, width * ROWS);
+    lv_disp_drv_init(&driver);
+    driver.hor_res=width; driver.ver_res=height;
+    driver.draw_buf=&buffer; driver.flush_cb=flush;
+    lv_disp_t *disp=lv_disp_drv_register(&driver);
+    if(!disp){lv_deinit();put_pixel=NULL;return -1;}
+    lv_obj_t *screen=lv_disp_get_scr_act(disp);
+    lv_obj_remove_style_all(screen);
+    lv_obj_set_style_bg_color(screen,lv_color_hex(0x10141e),0);
+    lv_obj_set_style_bg_opa(screen,LV_OPA_COVER,0);
+    lv_obj_clear_flag(screen,LV_OBJ_FLAG_SCROLLABLE);
+    const lv_font_t *font=width>=720?&lv_font_montserrat_48:&lv_font_montserrat_32;
+    lv_obj_t *name=menu_label(screen,title,font,0xf4f6ff,width*9/10);
+    lv_obj_align(name,LV_ALIGN_TOP_MID,0,height/6);
+    lv_obj_t *arc=lv_arc_create(screen);
+    lv_obj_set_size(arc,width*3/5,width*3/5);
+    lv_obj_align(arc,LV_ALIGN_CENTER,0,-height/16);
+    lv_arc_set_bg_angles(arc,0,360);
+    lv_arc_set_rotation(arc,270);
+    lv_arc_set_range(arc,0,100);
+    lv_arc_set_value(arc,progress<0?0:progress);
+    lv_obj_remove_style(arc,NULL,LV_PART_KNOB);
+    lv_obj_set_style_arc_color(arc,lv_color_hex(0x263448),LV_PART_MAIN);
+    lv_obj_set_style_arc_color(arc,lv_color_hex(0xa8c7fa),LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(arc,width/42,LV_PART_MAIN);
+    lv_obj_set_style_arc_width(arc,width/42,LV_PART_INDICATOR);
+    lv_obj_clear_flag(arc,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *num=menu_label(screen,value,font,0xa8c7fa,width/2);
+    lv_obj_align_to(num,arc,LV_ALIGN_CENTER,0,0);
+    lv_obj_t *hint=menu_label(screen,detail,&lv_font_montserrat_32,0xb8c3d6,width*9/10);
+    lv_obj_align(hint,LV_ALIGN_BOTTOM_MID,0,-height/7);
+    lv_refr_now(disp);
+    lv_disp_remove(disp);lv_deinit();put_pixel=NULL;pixel_context=NULL;
+    return 0;
 }
