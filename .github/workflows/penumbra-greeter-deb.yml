@@ -1,0 +1,83 @@
+name: Penumbra deb (arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: penumbra-env ref (branch, tag or commit)
+        required: false
+        default: main
+
+jobs:
+  build-deb:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout penumbra-env
+        uses: actions/checkout@v4
+        with:
+          repository: penumbra-mobile/penumbra-env
+          ref: ${{ inputs.ref }}
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu pkg-config binutils apt dpkg
+
+      - name: Install Rust + arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            ~/.cache/penumbra
+          key: penumbra-${{ hashFiles('Cargo.lock') }}
+          restore-keys: penumbra-
+
+      - name: Fix virtual package name in bootstrap script
+        # libstdc++-dev is virtual in Debian trixie with no install candidate;
+        # pin the concrete version so apt-get in bootstrap-sysroot.sh succeeds.
+        run: sed -i 's/libstdc++-dev/libstdc++-14-dev/' scripts/debian-arm64/bootstrap-sysroot.sh
+
+      - name: Bootstrap Debian arm64 sysroot
+        run: ./scripts/debian-arm64/bootstrap-sysroot.sh
+
+      - name: Add lib symlink in sysroot
+        # Debian trixie is usrmerged: libraries live in usr/lib, but the
+        # libc linker scripts reference absolute /lib/aarch64-linux-gnu paths.
+        # Without this symlink ld cannot find libm.so.6 inside the sysroot.
+        run: |
+          sysroot="$HOME/.cache/penumbra/debian-arm64-sysroot"
+          [ -e "$sysroot/lib" ] || ln -s usr/lib "$sysroot/lib"
+          ls -l "$sysroot/lib/aarch64-linux-gnu/libm.so.6"
+
+      - name: Cross-compile penumbra-greeter only
+        run: ./scripts/debian-arm64/build.sh -p penumbra-greeter
+
+      - name: Fix deb Depends in package script
+        # Single-package Depends is only libc6, but greeter links more
+        # (ssl, sqlite3, stdc++, gcc runtime, dbus, fontconfig, wayland...).
+        run: |
+          sed -i 's/depends="libc6"/depends="libc6, libgcc-s1, libstdc++6, libssl3, libsqlite3-0, libdbus-1-3, libfontconfig1, libfreetype6, libwayland-client0, libwayland-egl1, libxkbcommon0, libegl-mesa0, libgles2, libdrm2, libgbm1, libinput10, libseat1, libudev1"/' scripts/debian-arm64/package.sh
+          # $pkgname_0.1.0 is parsed as variable pkgname_0 under set -u; brace it.
+          sed -i 's/\$pkgname_0/${pkgname}_0/' scripts/debian-arm64/package.sh
+          grep 'depends=' scripts/debian-arm64/package.sh
+
+      - name: Build penumbra-greeter .deb package
+        run: |
+          rm -rf target/cross/debian-packages
+          ./scripts/debian-arm64/package.sh -p penumbra-greeter
+          ls -lh target/cross/debian-packages/
+
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: penumbra-greeter-deb-arm64
+          path: target/cross/debian-packages/*.deb
+          if-no-files-found: error
+          retention-days: 30
