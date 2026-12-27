@@ -4,6 +4,21 @@
 #include "../src/power-state.h"
 int main(void)
 {
+    int n=0;
+    assert(phone_cable_boot(4,16,0,1));
+    assert(!phone_cable_boot(4,16,1,1) && !phone_cable_boot(4,128,0,1));
+    assert(!phone_cable_boot(4,144,0,1) && !phone_cable_boot(4,16,-1,1));
+    assert(!phone_cable_boot(4,16,0,-1) && !phone_cable_boot(4,16,0,0));
+    assert(!phone_unplugged(0,0,&n) && !phone_unplugged(1,0,&n));
+    assert(!phone_unplugged(1,-1,&n) && n==0);
+    assert(!phone_unplugged(1,0,&n) && !phone_unplugged(1,0,&n));
+    assert(phone_unplugged(1,0,&n));
+    assert(phone_phase(1,2,0)==3 && phone_phase(1,5,0)==4);
+    assert(phone_phase(1,7,0)==5 && phone_phase(1,2,32)==2);
+    assert(phone_phase(0,2,0)==0 && phone_phase(1,-1,0)==1);
+    assert(phone_mv(32768,2)==3999 && phone_mv(128,1)==3999);
+    assert(phone_step(25,-1)==25 && phone_step(100,1)==100 && phone_step(50,1)==55);
+    puts("PASS: cable boot, warm reset, disconnect, SMB2 state, voltage and brightness");
     struct phone_wake s={0};
     assert(!phone_wake_touch(&s,1,0)); /* held before sleeping */
     assert(!phone_wake_touch(&s,0,10));

@@ -20,4 +20,7 @@ int battery_percent(int a,int b);
 int phone_power_render(int width, int height, const char *title,
                        const char *value, const char *detail, int progress,
                        demo_pixel_fn pixel, void *ctx);
+struct ui_rect phone_control(int w,int h,int slot);
+int phone_panel(int width,int height,const char *title,const char *value,
+                const char *detail,int progress,int brightness,demo_pixel_fn pixel,void *ctx);
 #endif

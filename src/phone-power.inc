@@ -233,78 +233,191 @@ static int do_phone_sleep(struct cmd_tbl *cmdtp,int flag,int argc,char *const ar
 U_BOOT_CMD(lvgl_sleep,1,0,do_phone_sleep,"Blank screen; key or double tap wakes","");
 static int do_phone_brightness(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv[])
 {
-    /* Software brightness, not WLED current/voltage programming. */
-    unsigned int n=phone_dim;
-    if(argc==2)n=simple_strtoul(argv[1],NULL,10);
-    else n=n==100?25:n+25;
-    if(n<25 || n>100)return CMD_RET_USAGE;
-    phone_dim=n;
-    printf("Software brightness: %u%%\n",n);
+    if(argc==2){
+        char *end;
+        ulong n=simple_strtoul(argv[1],&end,10);
+        if(*end || n<25 || n>100)return CMD_RET_USAGE;
+        phone_dim=n;
+        printf("Software brightness: %u%%\n",phone_dim);
+        return 0;
+    }
+    if(shell_active){
+        printf("Brightness %u%%. Use lvgl_brightness 25..100\n",phone_dim);
+        return 0;
+    }
+    struct udevice *dev,*touch;
+    struct video_priv *priv;
+    struct cli_ch_state cch;
+    char hint[64],value[16];
+    int shown=-1,armed=0,slot=-1;
+    ulong start=get_timer(0),idle=start;
     shell_back_pending=1;
+    if(get_framebuffer(&dev,&priv))return CMD_RET_FAILURE;
+    touch=ft8719_open(hint,sizeof(hint));
+    cli_ch_init(&cch);
+    for(;;){
+        schedule();
+        if(shown!=(int)phone_dim){
+            snprintf(value,sizeof(value),"%u%%",phone_dim);
+            if(phone_panel(priv->xsize,priv->ysize,"Brightness",value,
+               "Volume adjusts   |   Power returns",phone_dim,1,fb_pixel,priv) ||
+               sync_framebuffer(dev))return CMD_RET_FAILURE;
+            shown=phone_dim;
+        }
+        int ch=cli_ch_process(&cch,0),action=-1;
+        if(!ch)ch=cli_ch_process(&cch,tstc()?getchar():-ETIMEDOUT);
+        enum bootmenu_key key=bootmenu_conv_key(ch);
+        if(touch){
+            int x=0,y=0,s=ft8719_read(touch,&x,&y);
+            if(s==TOUCH_RELEASE){
+                action=slot;slot=-1;armed=1;
+            }else if(s==TOUCH_PRESS){
+                idle=get_timer(0);
+                if(armed){
+                    armed=0;
+                    for(int i=0;i<3;i++)
+                        if(ui_contains(phone_control(priv->xsize,priv->ysize,i),x,y))slot=i;
+                }else if(slot>=0 && !ui_contains(phone_control(priv->xsize,priv->ysize,slot),x,y))
+                    slot=-1;
+            }else{armed=0;slot=-1;}
+        }
+        if(get_timer(start)>350){
+            if(key==BKEY_SELECT || key==BKEY_QUIT || ch==3)break;
+            if(key==BKEY_UP || key==BKEY_DOWN)action=key==BKEY_UP;
+        }
+        if(action==2)break;
+        if(action>=0){
+            phone_dim=phone_step(phone_dim,action?1:-1);
+            idle=get_timer(0);
+        }
+        if(get_timer(idle)>=30000 && (!env_get("lvgl_sleep") || strcmp(env_get("lvgl_sleep"),"off"))){
+            phone_wait_wake(dev,priv,touch);
+            shown=-1;armed=0;slot=-1;start=idle=get_timer(0);
+        }
+        mdelay(25);
+    }
     return 0;
 }
 U_BOOT_CMD(lvgl_brightness,2,0,do_phone_brightness,"Software display brightness","[25..100]");
+
+static int phone_reg(int sid,int addr)
+{
+    struct udevice *p=phone_pmic(sid);
+    return p?pmic_reg_read(p,addr):-ENODEV;
+}
+static int phone_pair(int addr)
+{
+    int lo=phone_reg(2,addr),hi=phone_reg(2,addr+1);
+    return lo<0 || hi<0?-1:lo+(hi<<8);
+}
+/* PMI8998 FG Gen3. Reject torn shadow samples and invalid measurements. */
+static int phone_measure(char *out,size_t len,int usb)
+{
+    int phase=phone_phase(usb,phone_reg(2,0x1006),phone_reg(2,0x1007));
+    int raw=phone_pair(0x4150),mv=-1;
+    char temp[20]="-- C",volt[20]="-- mV";
+    if(raw>=0 && raw==phone_pair(0x4150)){
+        int q=(raw&2047)-1092;
+        if(q>=-160 && q<=500){
+            int n=q<0?-q:q;
+            snprintf(temp,sizeof(temp),"%s%d.%02d C",q<0?"-":"",n/4,n%4*25);
+        }
+    }
+    for(int i=0;i<3;i++){
+        int v=phone_pair(0x41a0);
+        if(v>=0 && v==phone_pair(0x41a6)){
+            mv=phone_mv(v,phone_reg(2,0x103));break;
+        }
+    }
+    if(mv>=0)snprintf(volt,sizeof(volt),"%d mV",mv);
+    snprintf(out,len,"%s   |   %s",volt,temp);
+    return phase;
+}
+static const char *const phone_states[]={"Disconnected","Status unknown","Charger fault",
+    "Charging","Charge terminated","Not charging"};
 static int do_phone_charge(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv[])
 {
     struct udevice *dev,*touch;
     struct video_priv *priv;
-    char hint[64],value[24],clock[40],detail[96];
-    int initial=phone_usb_present(),old_soc=-2,old_usb=-2;
-    struct udevice *power=NULL;
-    bool power_armed=false, power_down=false;
-    ulong power_start=0;
-    ulong last=get_timer(0),idle=last;
+    char hint[64],value[24],clock[40],detail[140],metrics[50];
+    int usb=phone_usb_present(),sub=phone_reg(0,0x805);
+    int reason=phone_reg(0,0x8c0),warm=phone_reg(0,0x8c2);
     bool automatic=argc==2&&!strcmp(argv[1],"auto");
-    if(automatic && (!phone_enabled("lvgl_charge_auto") || initial!=1))return 0;
+    const char *mode=env_get("lvgl_charge_auto");
+    if(argc==2 && !strcmp(argv[1],"info")){
+        int phase=phone_measure(metrics,sizeof(metrics),usb);
+        printf("PON subtype=%x reason=%x warm=%x USB=%d\n",sub,reason,warm,usb);
+        printf("%s | %s\n",phone_states[phase],metrics);
+        return 0;
+    }
+    if(argc==2 && !automatic)return CMD_RET_USAGE;
+    int rt_initial=phone_reg(0,0x810);
+    if(automatic && (rt_initial<0 || (mode && !strcmp(mode,"off")) ||
+       !phone_cable_boot(sub,reason,warm,usb) || (rt_initial&1)!=0))return 0;
+    if(shell_active)return CMD_RET_USAGE;
+    if(!automatic)shell_back_pending=1;
     if(get_framebuffer(&dev,&priv))return CMD_RET_FAILURE;
     touch=ft8719_open(hint,sizeof(hint));
-    bool redraw=true;
-    button_get_by_label("Power Button",&power);
+    struct phone_wake wake={0};
+    bool blank=false,armed=false,held=false,redraw=true;
+    int misses=0,frame=0;
+    ulong last=get_timer(0),idle=last,pressed=0,poll=last;
     for(;;){
         schedule();
-        if(tstc()){
-            int ch=getchar();
-            if(ch==3 || ch==27 || (!power&&(ch==13 || ch==10)))break;
-            idle=get_timer(0); /* volume keys keep monitor active */
-        }
-        if(power){
-            int state=button_get_state(power);
-            if(state==BUTTON_OFF){
-                if(power_down && get_timer(power_start)>=1200)break;
-                power_armed=true;power_down=false;
-            }else if(state==BUTTON_ON && power_armed && !power_down){
-                power_start=get_timer(0);power_down=true;idle=power_start;
-            }
-            if(power_down)idle=get_timer(0);
-        }
+        int ch=tstc()?getchar():0;
+        int rt=phone_reg(0,0x810);
+        if(ch==3 || (rt<0 && (ch==13 || ch==10)))break;
+        bool activity=ch!=0;
+        if(rt>=0 && !(rt&1)){
+            if(held && get_timer(pressed)>=1200)break;
+            held=false;armed=true;
+        }else if(rt>=0 && armed){
+            if(!held)pressed=get_timer(0);
+            held=true;activity=true;
+        }else if(rt<0){held=false;armed=false;}
         if(touch){
-            int x,y;
-            if(ft8719_read(touch,&x,&y)==TOUCH_PRESS)idle=get_timer(0);
+            int x,y,s=ft8719_read(touch,&x,&y);
+            if(blank)activity|=phone_wake_touch(&wake,s,get_timer(0));
+            else if(s==TOUCH_PRESS)activity=true;
         }
-        if(redraw || get_timer(last)>=2000){
-            int soc=phone_soc(),usb=phone_usb_present();
-            phone_clock(clock,sizeof(clock),true);
-            if(initial==1 && old_usb==0 && usb==0 && phone_enabled("lvgl_charge_poweroff")){
-                run_command("poweroff",0);
-                break; /* never loop on a failed poweroff */
+        if(activity){
+            idle=get_timer(0);
+            if(blank){blank=false;redraw=true;}
+        }
+        if(get_timer(poll)>=500){
+            poll=get_timer(0);
+            usb=phone_usb_present();
+            if(phone_unplugged(automatic,usb,&misses)){
+                if(phone_usb_present()==0){
+                    run_command("poweroff",0);
+                    break;
+                }
+                misses=0;
             }
-            old_usb=usb;old_soc=soc;
-            if(soc>=0)snprintf(value,sizeof(value),"%d%%",soc);
-            else snprintf(value,sizeof(value),"--%%");
-            snprintf(detail,sizeof(detail),"%s | %s",usb==1?"USB present":usb==0?"USB disconnected":"USB unknown",clock);
-            if(phone_power_render(priv->xsize,priv->ysize,"Charging monitor",value,detail,old_soc,fb_pixel,priv) || sync_framebuffer(dev))break;
-            last=get_timer(0);redraw=false;
         }
-        if(get_timer(idle)>=30000){
-            phone_wait_wake(dev,priv,touch);
-            idle=get_timer(0);redraw=true;
+        if(!blank && get_timer(idle)>=10000){
+            phone_blank(dev,priv);blank=true;phone_wake_reset(&wake);
+        }
+        if(!blank && (redraw || get_timer(last)>=800)){
+            int soc=phone_soc(),phase=phone_measure(metrics,sizeof(metrics),usb);
+            phone_clock(clock,sizeof(clock),true);
+            if(soc>=0)snprintf(value,sizeof(value),"%d%%",soc);
+            else strcpy(value,"--%");
+            snprintf(detail,sizeof(detail),"%s\n%s\nHold Power to return",metrics,clock);
+            const char *title=phone_states[phase];
+            if(phase==3){
+                static const char *const pulse[]={"Charging.","Charging..","Charging..."};
+                title=pulse[frame++%3];
+            }
+            if(phone_power_render(priv->xsize,priv->ysize,title,value,detail,soc,fb_pixel,priv) ||
+               sync_framebuffer(dev))break;
+            last=get_timer(0);redraw=false;
         }
         mdelay(30);
     }
-    if(!automatic)shell_back_pending=1;
     return 0;
 }
-U_BOOT_CMD(lvgl_charge,2,0,do_phone_charge,"Read-only charging monitor (hold power then release to return)","[auto]");
+U_BOOT_CMD(lvgl_charge,2,0,do_phone_charge,"Read-only charging monitor","[auto|info]");
 static int do_phone_usbboot(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv[])
 {
     /* Only the separate immutable host-mode DT build can enumerate host. */

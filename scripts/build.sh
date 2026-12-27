@@ -31,19 +31,19 @@ timeout 60 "$work/shell-test" "$out/lvgl-shell.ppm" "$out/lvgl-fastboot.ppm" | t
 gcc -Wall -Wextra -Werror "$root/tests/power.c" -o "$work/power-test"
 "$work/power-test" | tee "$out/power-state-test.log"
 gcc -no-pie -o "$work/power-render" "$root/tests/power-render.c" "$work/lvgl-objects/lvgl-demo-lib.o"
-timeout 60 "$work/power-render" "$out/splash.ppm" "$out/charging.ppm" | tee "$out/power-render-test.log"
+timeout 60 "$work/power-render" "$out/splash.ppm" "$out/charging.ppm" "$out/brightness.ppm" | tee "$out/power-render-test.log"
 python3 - "$out" <<'PY' | tee "$out/noir-palette-test.log"
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
 names = ("lvgl-demo.ppm", "lvgl-menu-page1.ppm", "lvgl-menu-page2.ppm",
-         "lvgl-shell.ppm", "lvgl-fastboot.ppm", "splash.ppm", "charging.ppm")
+         "lvgl-shell.ppm", "lvgl-fastboot.ppm", "splash.ppm", "charging.ppm", "brightness.ppm")
 for name in names:
     magic, dims, maxval, pixels = (root / name).read_bytes().split(b"\n", 3)
     assert magic == b"P6" and dims == b"1080 2246" and maxval == b"255", name
     assert len(pixels) == 1080 * 2246 * 3, name
     assert pixels[0::3] == pixels[1::3] == pixels[2::3], name
-print("PASS: AMOLED Noir grayscale rendering across seven test screens")
+print("PASS: AMOLED Noir grayscale rendering across eight test screens")
 PY
 
 cp "$root/src/phone-power.inc" "$boot/cmd/lvgl-phone-power.inc"

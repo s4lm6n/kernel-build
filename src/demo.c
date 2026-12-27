@@ -390,9 +390,13 @@ void shell_render_text(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
     s->dirty=0;
 }
 
-/* Static LVGL recovery-style power screen. Progress < 0 hides the gauge. */
-int phone_power_render(int width, int height, const char *title,
-                       const char *value, const char *detail, int progress,
+struct ui_rect phone_control(int w,int h,int slot)
+{
+    if(slot==2)return (struct ui_rect){w/4,h*83/100,w/2,h/12};
+    return (struct ui_rect){slot?w*53/100:w/10,h*63/100,w*37/100,h/12};
+}
+int phone_panel(int width, int height, const char *title,
+                       const char *value, const char *detail, int progress, int brightness,
                        demo_pixel_fn pixel, void *ctx)
 {
     static lv_disp_draw_buf_t buffer;
@@ -433,8 +437,28 @@ int phone_power_render(int width, int height, const char *title,
     lv_obj_t *num=menu_label(screen,value,font,0xffffff,width/2);
     lv_obj_align_to(num,arc,LV_ALIGN_CENTER,0,0);
     lv_obj_t *hint=menu_label(screen,detail,&lv_font_montserrat_32,0xbdbdbd,width*9/10);
-    lv_obj_align(hint,LV_ALIGN_BOTTOM_MID,0,-height/7);
+    lv_obj_align(hint,LV_ALIGN_BOTTOM_MID,0,brightness?-height/4:-height/7);
+    if(brightness){
+        const char *labels[]={"- 5%","+ 5%",LV_SYMBOL_LEFT "  Back"};
+        for(int i=0;i<3;i++){
+            struct ui_rect r=phone_control(width,height,i);
+            lv_obj_t *card=lv_obj_create(screen);
+            lv_obj_remove_style_all(card);
+            lv_obj_set_pos(card,r.x,r.y);
+            lv_obj_set_size(card,r.w,r.h);
+            lv_obj_set_style_radius(card,width/30,0);
+            lv_obj_set_style_bg_color(card,lv_color_hex(i==2?0x242424:0xffffff),0);
+            lv_obj_set_style_bg_opa(card,LV_OPA_COVER,0);
+            lv_obj_center(menu_label(card,labels[i],font,i==2?0xffffff:0,0));
+        }
+    }
     lv_refr_now(disp);
     lv_disp_remove(disp);lv_deinit();put_pixel=NULL;pixel_context=NULL;
     return 0;
+}
+
+int phone_power_render(int w,int h,const char *title,const char *value,
+                       const char *detail,int progress,demo_pixel_fn pixel,void *ctx)
+{
+    return phone_panel(w,h,title,value,detail,progress,0,pixel,ctx);
 }

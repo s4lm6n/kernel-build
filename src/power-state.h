@@ -35,4 +35,34 @@ static inline unsigned int phone_local_epoch(unsigned int utc, int ist)
 {
     return utc + (ist ? 19800U : 0U);
 }
+/* PM8998 Gen2 primary PON. Reject mixed triggers and read errors. */
+static inline int phone_cable_boot(int subtype,int reason,int warm,int usb)
+{
+    return subtype==4 && reason==0x10 && warm==0 && usb==1;
+}
+static inline int phone_unplugged(int automatic,int usb,int *count)
+{
+    *count=automatic && usb==0 ? *count+1 : 0;
+    return *count>=3;
+}
+static inline int phone_step(int current_value,int direction)
+{
+    int n=current_value+direction*5;
+    return n<25?25:n>100?100:n;
+}
+static inline int phone_phase(int usb,int status,int error)
+{
+    if(usb==0)return 0;
+    if(usb!=1 || status<0 || error<0)return 1;
+    if(error & 0x70)return 2;
+    if((status&7)<=4)return 3;
+    return (status&7)==5?4:5;
+}
+static inline int phone_mv(int raw,int major)
+{
+    if(raw<0 || major<0)return -1;
+    if(major<2)raw=(raw>>8)|((raw&255)<<8);
+    int mv=(unsigned long long)raw*122070/1000000;
+    return mv>=2000 && mv<=5000?mv:-1;
+}
 #endif
