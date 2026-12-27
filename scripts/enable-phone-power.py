@@ -14,9 +14,10 @@ replace('/* Negative return requests the original ANSI menu.', '#include "lvgl-p
 replace('ulong last_battery=get_timer(0);','ulong last_battery=get_timer(0),last_activity=get_timer(0);')
 replace('touch = ft8719_open(touch_hint, sizeof(touch_hint));\n    battery_read(battery,sizeof(battery));','phone_splash(dev,priv);\n    touch = ft8719_open(touch_hint, sizeof(touch_hint));\n    phone_status(battery,sizeof(battery));')
 replace('battery_read(next_battery,sizeof(next_battery));','phone_status(next_battery,sizeof(next_battery));')
+replace('get_timer(last_battery)>=5000','get_timer(last_battery)>=1000')
 replace('key=bootmenu_conv_key(ch);','''key=bootmenu_conv_key(ch);
             if(key!=BKEY_NONE)last_activity=get_timer(0);
-            if(get_timer(last_activity)>=30000 &&
+            if(get_timer(last_activity)>=10000 &&
                (!env_get("lvgl_sleep") || strcmp(env_get("lvgl_sleep"),"off"))) {
                 boot_menu_end();
                 phone_wait_wake(dev,priv,touch);

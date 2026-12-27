@@ -164,7 +164,41 @@ static const struct menu_style *find_style(const char *title)
 
 static lv_disp_t *menu_disp;
 static lv_obj_t *menu_cards[BOOT_MENU_PAGE], *menu_icons[BOOT_MENU_PAGE], *menu_labels[BOOT_MENU_PAGE], *menu_battery;
+static lv_obj_t *menu_clock,*menu_current;
 static int menu_first, menu_selected, menu_count;
+static void battery_text(char *out,int len,const char *status)
+{
+    int soc=0,i=0;
+    while(status[i]>='0' && status[i]<='9' && i<3){soc=soc*10+status[i]-'0';i++;}
+    const char *symbol=i==0?LV_SYMBOL_BATTERY_EMPTY:soc>=90?LV_SYMBOL_BATTERY_FULL:
+        soc>=65?LV_SYMBOL_BATTERY_3:soc>=40?LV_SYMBOL_BATTERY_2:
+        soc>=15?LV_SYMBOL_BATTERY_1:LV_SYMBOL_BATTERY_EMPTY;
+    const char *suffix=strstr(status," CHG")?" " LV_SYMBOL_CHARGE:
+        strstr(status," FULL")?" Full":strstr(status," USB")?" USB":"";
+    if(i && status[i]=='%')lv_snprintf(out,len,"%s %d%%%s",symbol,soc,suffix);
+    else lv_snprintf(out,len,"%s --%%%s",symbol,suffix);
+}
+static void menu_status_update(const char *status)
+{
+    char battery[24],clock[24]="--:-- IST",current[24]="",label[48];
+    const char *sep=strchr(status,'|');
+    if(sep){
+        int n=sep-status;
+        if(n>=(int)sizeof(battery))n=sizeof(battery)-1;
+        memcpy(battery,status,n);battery[n]=0;
+        const char *end=strchr(sep+1,'|');
+        if(end){
+            n=end-sep-1;
+            if(n>=(int)sizeof(clock))n=sizeof(clock)-1;
+            memcpy(clock,sep+1,n);clock[n]=0;
+            lv_snprintf(current,sizeof(current),"%s",end+1);
+        }else lv_snprintf(clock,sizeof(clock),"%s",sep+1);
+    }else lv_snprintf(battery,sizeof(battery),"%s",status);
+    battery_text(label,sizeof(label),battery);
+    lv_label_set_text(menu_battery,label);
+    lv_label_set_text(menu_clock,clock);
+    lv_label_set_text(menu_current,current);
+}
 static char menu_hint[80], menu_status[48];
 
 void boot_menu_end(void)
@@ -200,7 +234,7 @@ int boot_menu_live(int width, int height, const char *const *titles,
             menu_selected=selected;
         }
         if(strcmp(menu_status,status)) {
-            lv_label_set_text(menu_battery,status);
+            menu_status_update(status);
             lv_snprintf(menu_status,sizeof(menu_status),"%s",status);
         }
         lv_refr_now(menu_disp);
@@ -231,18 +265,26 @@ int boot_menu_live(int width, int height, const char *const *titles,
     const lv_font_t *heading = width >= 800 ? &lv_font_montserrat_48 : &lv_font_montserrat_32;
     const lv_font_t *small = width >= 800 ? &lv_font_montserrat_32 : &lv_font_montserrat_14;
     lv_obj_t *title = menu_label(screen, LV_SYMBOL_SETTINGS "  Boot Manager", heading, 0xf5f5f5, width - 32);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, width / 24, height / 23);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, width / 24, height * 10 / 100);
     lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_t *page = menu_label(screen, "Poco F1  |  U-Boot", small, 0xbdbdbd, width - 32);
-    lv_obj_align(page, LV_ALIGN_TOP_LEFT, width / 24, height / 11);
+    lv_obj_align(page, LV_ALIGN_TOP_LEFT, width / 24, height * 13 / 100);
+    if(width<800)lv_obj_add_flag(page,LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_style_text_align(page, LV_TEXT_ALIGN_LEFT, 0);
 
     menu_disp=disp;
     menu_first=first;menu_selected=selected;menu_count=count;
     lv_snprintf(menu_hint,sizeof(menu_hint),"%s",hint);
     lv_snprintf(menu_status,sizeof(menu_status),"%s",status);
-    menu_battery=menu_label(screen,status,small,0xbdbdbd,0);
-    lv_obj_align(menu_battery,LV_ALIGN_TOP_RIGHT,-width/24,height/11);
+    /* 6% top inset clears the Beryllium notch; independent centered clock. */
+    menu_clock=menu_label(screen,"--:-- IST",small,0xf5f5f5,0);
+    lv_obj_align(menu_clock,LV_ALIGN_TOP_MID,0,height*6/100);
+    menu_battery=menu_label(screen,"",small,0xf5f5f5,0);
+    lv_obj_align(menu_battery,LV_ALIGN_TOP_RIGHT,-width/24,height*6/100);
+    menu_current=menu_label(screen,"",small,0xbdbdbd,0);
+    lv_obj_align(menu_current,LV_ALIGN_TOP_RIGHT,-width/24,height*13/100);
+    if(width<800)lv_obj_add_flag(menu_current,LV_OBJ_FLAG_HIDDEN);
+    menu_status_update(status);
     for (int slot = 0; slot < BOOT_MENU_PAGE && first + slot < count; ++slot) {
         int index = first + slot, active = index == selected;
         struct ui_rect r = boot_menu_rect(width, height, slot);
@@ -332,7 +374,9 @@ int shell_render(struct shell_state *s,demo_pixel_fn pixel,void *ctx)
         lv_obj_set_pos(hint,s->w/32,s->h*81/100);
     }
     if (s->battery[0]) {
-        lv_obj_t *battery = menu_label(screen, s->battery, keyfont, 0xbdbdbd, 0);
+        char label[48];
+        battery_text(label,sizeof(label),s->battery);
+        lv_obj_t *battery = menu_label(screen, label, keyfont, 0xbdbdbd, 0);
         lv_obj_align(battery, LV_ALIGN_TOP_RIGHT, -s->w/32, keyboard?back.y+back.h/3:s->h/22);
     }
     shell_box(screen,shell_terminal_rect(s),0,0x0a0a0a);

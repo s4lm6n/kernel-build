@@ -79,15 +79,25 @@ int main(int argc, char **argv)
     if(battery_percent(0,0)!=0 || battery_percent(255,255)!=100 ||
        battery_percent(128,128)!=50 || battery_percent(127,128)!=-1 ||
        battery_percent(-1,-1)!=-1)return 7;
-    if(boot_menu_live(W,H,titles,count,0,"Touch: ready","73% USB",pixel,NULL))return 8;
+    if(boot_menu_live(W,H,titles,count,0,"Touch: ready","73% CHG|19:12 IST|+500 mA",pixel,NULL))return 8;
+    /* top 6% clear of notch, actual time glyphs centered, icon at right */
+    int center=0,right=0;
+    for(int y=0;y<H*6/100;y++)
+        for(int x=0;x<W;x++)if(fb[y*W+x])return 15;
+    for(int y=H*6/100;y<H*10/100;y++)
+        for(int x=0;x<W;x++)if(fb[y*W+x]){
+            if(x>W*40/100 && x<W*60/100)center++;
+            if(x>W*75/100)right++;
+        }
+    if(!center||!right)return 16;
     if(save(argv[1]))return 9;
     writes=0;
-    if(boot_menu_live(W,H,titles,count,1,"Touch: ready","73% USB",pixel,NULL))return 10;
+    if(boot_menu_live(W,H,titles,count,1,"Touch: ready","73% CHG|19:12 IST|+500 mA",pixel,NULL))return 10;
     if(!writes||writes>=W*H/2||invalid)return 11;
     struct ui_rect active=boot_menu_rect(W,H,1);
     if(fb[(active.y+active.h/5)*W+active.x+active.w/2]!=0xffffff)return 12;
     writes=0;
-    if(boot_menu_live(W,H,titles,count,1,"Touch: ready","72%",pixel,NULL))return 13;
+    if(boot_menu_live(W,H,titles,count,1,"Touch: ready","72%|19:13 IST|-120 mA",pixel,NULL))return 13;
     if(!writes||writes>=W*H/2||invalid)return 14;
     boot_menu_end();
     puts("PASS: battery scaling, same-page selection partial redraw and live battery updates");

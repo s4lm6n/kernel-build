@@ -4,6 +4,21 @@
 #include "../src/power-state.h"
 int main(void)
 {
+    int ma;
+    assert(!phone_current_ma(0xfc00,2,&ma) && ma==499);
+    assert(!phone_current_ma(0x0400,2,&ma) && ma==-499);
+    assert(!phone_current_ma(0x00fc,1,&ma) && ma==499);
+    assert(phone_current_ma(-1,2,&ma)<0);
+    assert(phone_cable_boot_secondary(4,0x20,0,1,0x10,0));
+    assert(!phone_cable_boot_secondary(4,0x20,0,1,-1,-1));
+    assert(!phone_cable_boot_secondary(4,0x20,0,1,0x80,0));
+    assert(!phone_cable_boot_secondary(4,0x20,1,1,0x10,0));
+    assert(!phone_cable_boot_secondary(4,0x20,0,1,0x10,1));
+    assert(!phone_cable_boot_secondary(4,0x20,0,0,0x10,0));
+    assert(phone_rtc_valid(36891047,1761142325,36890000));
+    assert(!phone_rtc_valid(100,1761142325,36890000)); /* reset */
+    assert(!phone_rtc_valid(0xffffffffU,1761142325,0)); /* overflow */
+    puts("PASS: secondary PON confirmation, signed current and RTC reset/overflow guard");
     int n=0;
     assert(phone_cable_boot(4,16,0,1));
     assert(!phone_cable_boot(4,16,1,1) && !phone_cable_boot(4,128,0,1));

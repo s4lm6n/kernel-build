@@ -40,6 +40,28 @@ static inline int phone_cable_boot(int subtype,int reason,int warm,int usb)
 {
     return subtype==4 && reason==0x10 && warm==0 && usb==1;
 }
+/* PON1 is a secondary-PMIC trigger, not USB on its own. */
+static inline int phone_cable_boot_secondary(int subtype,int reason,int warm,int usb,
+                                             int secondary,int sec_warm)
+{
+    return phone_cable_boot(subtype,reason,warm,usb) ||
+        (subtype==4 && reason==0x20 && warm==0 && usb==1 &&
+         secondary==0x10 && sec_warm==0);
+}
+static inline int phone_current_ma(int raw,int major,int *ma)
+{
+    if(raw<0 || raw>65535 || major<0)return -1;
+    if(major<2)raw=(raw>>8)|((raw&255)<<8);
+    if(raw&32768)raw-=65536;
+    *ma=-(int)((long long)raw*488281/1000000);
+    return 0;
+}
+static inline int phone_rtc_valid(unsigned int raw,unsigned int offset,
+                                  unsigned int anchor)
+{
+    unsigned long long unix_sec=(unsigned long long)raw+offset;
+    return raw>=anchor && unix_sec>=1577836800ULL && unix_sec<=4102444799ULL;
+}
 static inline int phone_unplugged(int automatic,int usb,int *count)
 {
     *count=automatic && usb==0 ? *count+1 : 0;

@@ -35,7 +35,7 @@ static void battery_read(char *text,size_t len)
      * Charging regulation remains entirely with existing firmware/hardware. */
     struct udevice *pmic;
     ofnode node=ofnode_path("/soc@0/spmi@c440000/pmic@2");
-    int pct=-1,usb=-1;
+    int pct=-1,usb=-1,phase=-1;
     const char *off=env_get("lvgl_battery");
     if(off&&!strcmp(off,"off")) { text[0]=0; return; }
     if(ofnode_valid(node) && !uclass_get_device_by_ofnode(UCLASS_PMIC,node,&pmic)) {
@@ -46,11 +46,15 @@ static void battery_read(char *text,size_t len)
             if(pct>=0 || a<0 || b<0)break;
         }
         usb=pmic_reg_read(pmic,0x1310);
+        if(usb>=0 && (usb&BIT(4))){
+            int a=pmic_reg_read(pmic,0x1006),b=pmic_reg_read(pmic,0x1007);
+            if(a>=0 && b>=0 && !(b&0x70))phase=a&7;
+        }
     }
     if(pct>=0)
-        snprintf(text,len,"%d%% %s",pct,usb>=0&&(usb&BIT(4))?"USB":"");
+        snprintf(text,len,"%d%% %s",pct,phase>=0&&phase<=4?"CHG":phase==5?"FULL":usb>=0&&(usb&BIT(4))?"USB":"");
     else
-        snprintf(text,len,"Battery -- %s",usb>=0&&(usb&BIT(4))?"USB":"");
+        snprintf(text,len,"Battery -- %s",phase>=0&&phase<=4?"CHG":phase==5?"FULL":usb>=0&&(usb&BIT(4))?"USB":"");
 }
 
 static void fb_pixel(void *ctx, int x, int y, unsigned int rgb)
