@@ -436,12 +436,18 @@ static int do_phone_charge(struct cmd_tbl *cmdtp,int flag,int argc,char *const a
         int phase=phone_measure(metrics,sizeof(metrics),usb);
         printf("PON subtype=%x reason=%x warm=%x USB=%d\n",sub,reason,warm,usb);
         printf("Secondary SID=%d subtype=%x reason=%x warm=%x\n",second_sid,second_sub,second,second_warm);
+        int rt=phone_reg(0,0x810);
+        bool matched=phone_cable_boot_secondary(sub,reason,warm,usb,second,second_warm) ||
+            phone_beryllium_cable_boot(sub,reason,warm,usb,second_sid,second_sub,second,second_warm);
+        printf("Cable signature=%s, Power=%s, auto=%s\n",matched?"match":"no match",
+               rt<0?"unknown":rt&1?"pressed":"released",mode?mode:"default");
         printf("%s | %s\n",phone_states[phase],metrics);
         return 0;
     }
     if(argc==2 && !automatic)return CMD_RET_USAGE;
     int rt_initial=phone_reg(0,0x810);
-    bool cable=phone_cable_boot_secondary(sub,reason,warm,usb,second,second_warm);
+    bool cable=phone_cable_boot_secondary(sub,reason,warm,usb,second,second_warm) ||
+        phone_beryllium_cable_boot(sub,reason,warm,usb,second_sid,second_sub,second,second_warm);
     /* Optional device calibration only, never infer USB from PON1 alone by default. */
     if(mode && !strcmp(mode,"pon1") && sub==4 && reason==0x20 && warm==0 &&
        usb==1 && second_warm<=0 && (second<0 || second==0 || second==0x10))cable=true;

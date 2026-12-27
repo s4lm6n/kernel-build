@@ -48,6 +48,17 @@ static inline int phone_cable_boot_secondary(int subtype,int reason,int warm,int
         (subtype==4 && reason==0x20 && warm==0 && usb==1 &&
          secondary==0x10 && sec_warm==0);
 }
+/* Beryllium EBBG device measurements:
+ * cable insertion: primary 0x20, PMI8998 SID2 subtype 5 reason 0x20.
+ * plugged Restart: primary 0x21, secondary 0x20.
+ * Require exact signature; never mask away hard-reset/key/mixed triggers.
+ */
+static inline int phone_beryllium_cable_boot(int subtype,int reason,int warm,int usb,
+                                            int sid,int sec_sub,int sec_reason,int sec_warm)
+{
+    return subtype==4 && reason==0x20 && warm==0 && usb==1 &&
+           sid==2 && sec_sub==5 && sec_reason==0x20 && sec_warm==0;
+}
 static inline int phone_current_ma(int raw,int major,int *ma)
 {
     if(raw<0 || raw>65535 || major<0)return -1;

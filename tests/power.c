@@ -4,6 +4,16 @@
 #include "../src/power-state.h"
 int main(void)
 {
+    /* Exact device readings from cold charger insertion and plugged Restart. */
+    assert(phone_beryllium_cable_boot(4,0x20,0,1,2,5,0x20,0));
+    assert(!phone_beryllium_cable_boot(4,0x21,0,1,2,5,0x20,0));
+    assert(!phone_beryllium_cable_boot(4,0xa0,0,1,2,5,0x20,0));
+    assert(!phone_beryllium_cable_boot(4,0x20,1,1,2,5,0x20,0));
+    assert(!phone_beryllium_cable_boot(4,0x20,0,0,2,5,0x20,0));
+    assert(!phone_beryllium_cable_boot(4,0x20,0,1,3,5,0x20,0));
+    assert(!phone_beryllium_cable_boot(4,0x20,0,1,2,5,0x20,1));
+    assert(!phone_beryllium_cable_boot(4,0x20,0,1,-1,-1,-1,-1));
+    puts("PASS: Beryllium cable insertion 0x20/0x20 and plugged Restart 0x21/0x20 differentiated");
     int ma;
     assert(!phone_current_ma(0xfc00,2,&ma) && ma==499);
     assert(!phone_current_ma(0x0400,2,&ma) && ma==-499);
