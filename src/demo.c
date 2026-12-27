@@ -185,12 +185,14 @@ static void menu_status_update(const char *status)
     if(sep){
         int n=sep-status;
         if(n>=(int)sizeof(battery))n=sizeof(battery)-1;
-        memcpy(battery,status,n);battery[n]=0;
+        for(int i=0;i<n;i++)battery[i]=status[i];
+        battery[n]=0;
         const char *end=strchr(sep+1,'|');
         if(end){
             n=end-sep-1;
             if(n>=(int)sizeof(clock))n=sizeof(clock)-1;
-            memcpy(clock,sep+1,n);clock[n]=0;
+            for(int i=0;i<n;i++)clock[i]=sep[1+i];
+            clock[n]=0;
             lv_snprintf(current,sizeof(current),"%s",end+1);
         }else lv_snprintf(clock,sizeof(clock),"%s",sep+1);
     }else lv_snprintf(battery,sizeof(battery),"%s",status);
