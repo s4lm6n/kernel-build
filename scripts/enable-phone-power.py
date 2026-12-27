@@ -16,6 +16,10 @@ replace('touch = ft8719_open(touch_hint, sizeof(touch_hint));\n    battery_read(
 replace('battery_read(next_battery,sizeof(next_battery));','phone_status(next_battery,sizeof(next_battery));')
 replace('get_timer(last_battery)>=5000','get_timer(last_battery)>=1000')
 replace('key=bootmenu_conv_key(ch);','''key=bootmenu_conv_key(ch);
+            if(phone_charge_filter(ch!=0)) {
+                cli_ch_init(&cch);
+                key=BKEY_NONE;
+            }
             if(key!=BKEY_NONE)last_activity=get_timer(0);
             if(get_timer(last_activity)>=10000 &&
                (!env_get("lvgl_sleep") || strcmp(env_get("lvgl_sleep"),"off"))) {

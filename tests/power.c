@@ -14,6 +14,22 @@ int main(void)
     assert(!phone_beryllium_cable_boot(4,0x20,0,1,2,5,0x20,1));
     assert(!phone_beryllium_cable_boot(4,0x20,0,1,-1,-1,-1,-1));
     puts("PASS: Beryllium cable insertion 0x20/0x20 and plugged Restart 0x21/0x20 differentiated");
+    struct phone_release_guard release={0};
+    assert(!phone_release_ready(&release,1,0,100)); /* held */
+    assert(!phone_release_ready(&release,0,0,200)); /* physical release */
+    assert(!phone_release_ready(&release,0,1,210)); /* delayed Enter */
+    assert(!phone_release_ready(&release,0,0,220));
+    assert(!phone_release_ready(&release,0,0,519));
+    assert(phone_release_ready(&release,0,0,520));
+    assert(!phone_release_ready(&release,1,0,530)); /* bounced/held again */
+    assert(!phone_release_ready(&release,0,0,540));
+    assert(!phone_release_ready(&release,0,1,800)); /* repeated event */
+    assert(!phone_release_ready(&release,0,0,810));
+    assert(phone_release_ready(&release,0,0,1110));
+    release=(struct phone_release_guard){0};
+    assert(!phone_release_ready(&release,-1,0,0)); /* error: quiet fallback */
+    assert(phone_release_ready(&release,-1,0,300));
+    puts("PASS: charge handoff waits for release and drains delayed/repeated Enter");
     int ma;
     assert(!phone_current_ma(0xfc00,2,&ma) && ma==499);
     assert(!phone_current_ma(0x0400,2,&ma) && ma==-499);

@@ -355,6 +355,32 @@ static int phone_reg(int sid,int addr)
     struct udevice *p=phone_pmic(sid);
     return p?pmic_reg_read(p,addr):-ENODEV;
 }
+/* Only active after leaving the charging screen. Consume its queued
+ * console events before preboot hands off to the normal boot menu. */
+static struct phone_release_guard charge_release;
+static bool charge_handoff;
+static bool phone_charge_filter(int pending)
+{
+    if(!charge_handoff)return false;
+    if(phone_release_ready(&charge_release,phone_reg(0,0x810),pending,get_timer(0)))
+        charge_handoff=false;
+    return true; /* even the sample which completes the guard is discarded */
+}
+static void phone_charge_drain(void)
+{
+    charge_release=(struct phone_release_guard){0};
+    charge_handoff=true;
+    ulong start=get_timer(0);
+    while(charge_handoff && get_timer(start)<2000){
+        schedule();
+        int pending=tstc();
+        if(pending)getchar();
+        phone_charge_filter(pending);
+        mdelay(10);
+    }
+    /* If a key is still held, the LVGL menu continues guarding console
+     * input while keeping touchscreen navigation available. */
+}
 static int phone_pair(int addr)
 {
     int lo=phone_reg(2,addr),hi=phone_reg(2,addr+1);
@@ -460,17 +486,17 @@ static int do_phone_charge(struct cmd_tbl *cmdtp,int flag,int argc,char *const a
     if(get_framebuffer(&dev,&priv))return CMD_RET_FAILURE;
     touch=ft8719_open(hint,sizeof(hint));
     struct phone_wake wake={0};
-    bool blank=false,armed=false,held=false,redraw=true;
+    bool blank=false,armed=false,held=false,redraw=true,return_to_menu=false;
     int misses=0,frame=0,wled_changed=0;
     ulong last=get_timer(0),idle=last,pressed=0,poll=last;
     for(;;){
         schedule();
         int ch=tstc()?getchar():0;
         int rt=phone_reg(0,0x810);
-        if(ch==3 || (rt<0 && (ch==13 || ch==10)))break;
+        if(ch==3 || (rt<0 && (ch==13 || ch==10))){return_to_menu=true;break;}
         bool activity=ch!=0;
         if(rt>=0 && !(rt&1)){
-            if(held && get_timer(pressed)>=1200)break;
+            if(held && get_timer(pressed)>=1200){return_to_menu=true;break;}
             held=false;armed=true;
         }else if(rt>=0 && armed){
             if(!held)pressed=get_timer(0);
@@ -518,6 +544,7 @@ static int do_phone_charge(struct cmd_tbl *cmdtp,int flag,int argc,char *const a
         mdelay(30);
     }
     phone_wled_restore(wled_changed);
+    if(return_to_menu)phone_charge_drain();
     return 0;
 }
 U_BOOT_CMD(lvgl_charge,2,0,do_phone_charge,"Read-only charging monitor","[auto|info]");

@@ -29,6 +29,25 @@ static inline int phone_wake_touch(struct phone_wake *s, int sample, unsigned lo
     }
     return 0;
 }
+/* A PMIC release can enqueue Enter after tstc() initially reported empty.
+ * Require a quiet interval after the last byte or pressed sample. */
+struct phone_release_guard {
+    unsigned long quiet_since;
+    int quiet;
+};
+static inline int phone_release_ready(struct phone_release_guard *s,
+                                      int rt, int pending, unsigned long now)
+{
+    if (pending || (rt >= 0 && (rt & 1))) {
+        s->quiet=0;
+        return 0;
+    }
+    if (!s->quiet) {
+        s->quiet=1;
+        s->quiet_since=now;
+    }
+    return now-s->quiet_since>=300;
+}
 /* Asia/Kolkata is UTC+05:30 (no daylight saving for supported RTC dates).
  * The resolved UTC epoch is never modified or written to the RTC. */
 static inline unsigned int phone_local_epoch(unsigned int utc, int ist)
